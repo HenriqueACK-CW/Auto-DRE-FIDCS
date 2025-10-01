@@ -1,0 +1,418 @@
+/* ================= BTG Configuration ================= */
+const CFG_BTG = {
+  LABELS_SUB:   ['antecipation/carteira_btg', 'carteira_btg'],
+  LABELS_CLASS: ['antecipation/carteira_btg', 'carteira_btg'],
+  LABELS_EXTR:  ['antecipation/carteira_btg', 'carteira_btg'],
+  RX_SUB:   /^carteira[_\- ]?CLOUDWALK[_\- ]/i,
+  RX_CLASS: /^carteira[_\- ]?CLOUDWALK[_\- ].*classe.*\.(xlsx|xlsm|xls)$/i,
+  RX_XLSX:  /\.(xlsx|xlsm|xls)$/i,
+  RX_EXTRATO: /^(extrato|mov)/i  // BTG extrato files start with "extrato" or "mov"
+};
+
+/* ================= BTG Helpers ================= */
+function* iterMessagesByAnyLabel_(names){
+  const uniq = Array.from(new Set(names||[]));
+  const cutoff = new Date(Date.now() - (CFG.LOOKBACK_DAYS||8)*24*60*60*1000);
+  const max = (CFG.MAX_THREADS_PER_RUN||150);
+  const step = 200;
+  let yielded=0;
+  for (const name of uniq){
+    const lbl = GmailApp.getUserLabelByName(name);
+    if (!lbl) { console.log('label not found', name); continue; }
+    for (let start=0; yielded<max; start+=step){
+      const threads = lbl.getThreads(start, Math.min(step, max-yielded));
+      if (!threads.length) break;
+      for (const th of threads){
+        if (th.getLastMessageDate() < cutoff) { start=Infinity; break; }
+        for (const msg of th.getMessages()){
+          yielded++; yield msg; if (yielded>=max) break;
+        }
+      }
+    }
+  }
+  console.log('BTG iterMessagesByAnyLabel_ yielded', yielded);
+}
+
+// Extract date from BTG email subject (e.g., "FIDC CLOUDWALK AI | Arquivos 16/09/2025")
+function extractBtgSubjectDate_(subject){
+  const m = subject.match(/\b([0-3]?\d)\/([01]?\d)\/(\d{4})\b/);
+  if(!m) return '';
+  const pad = n => ('0'+n).slice(-2);
+  return `${m[3]}-${pad(m[2])}-${pad(m[1])}`;  // Convert to ISO format
+}
+
+// Extract fund from BTG email subject
+function extractBtgSubjectFund_(subject){
+  // Pattern: "FIDC CLOUDWALK AI | Arquivos" or "CLOUDWALK PI FIDC | Arquivos"
+  const s = String(subject||'').toUpperCase();
+  
+  // Try to find fund name between CLOUDWALK and FIDC/|
+  if (s.includes('CLOUDWALK AI')) return 'AI';
+  if (s.includes('CLOUDWALK PI')) return 'PI';
+  
+  // Fallback: extract text between CLOUDWALK and |
+  const m = s.match(/CLOUDWALK\s+([^|]+?)(?:\s+FIDC|\s*\|)/);
+  if (m) return m[1].trim();
+  
+  return '';
+}
+
+/* ================= BTG SUB ================= */
+function ingestBtgCarteira(){
+  console.log('BTG SUB start');
+  const ss = SpreadsheetApp.openById(CFG.MASTER_SPREADSHEET_ID);
+  const shSub = ensureSheet_(ss, CFG.SHEET_SUB, [
+    'Subject Date','Report Date','Fund','Patrimônio Fechamento (Subclasse)','Fonte'
+  ]);
+  const fonteSet = getExistingFonteSet_(shSub, 5);
+  let rows=[];
+  
+  for (const msg of iterMessagesByAnyLabel_(CFG_BTG.LABELS_SUB)){
+    const subj = msg.getSubject()||'';
+    const dateISO = extractBtgSubjectDate_(subj);  // Get date from subject
+    const fund = extractBtgSubjectFund_(subj);     // Get fund from subject
+    
+    if (!dateISO) {
+      console.log('BTG SUB skip - no date in subject:', subj);
+      continue;
+    }
+    
+    for (const att of msg.getAttachments({includeInlineImages:false, includeAttachments:true})) {
+      const name = att.getName();
+      if (!CFG_BTG.RX_XLSX.test(name)) continue;
+      
+      // Check if it's a SUB file (not CLASSE, not EXTRATO)
+      const isSubFile = CFG_BTG.RX_SUB.test(name) && 
+                        !name.toLowerCase().includes('classe') &&
+                        !name.toLowerCase().includes('extrato') &&
+                        !name.toLowerCase().includes('mov');
+      
+      if (!isSubFile) {
+        console.log('BTG SUB skip - not a SUB file:', name);
+        continue;
+      }
+      
+      const src = `${msg.getDate().toISOString().slice(0,10)} | ${name}`;
+      if (fonteSet.has(src)) continue;
+      
+      console.log('BTG SUB parse', {subject: subj, name, dateISO, fund});
+      
+      try {
+        const parsed = parseBTGCarteiraXlsx_(att);
+        if (!parsed || !parsed.patrimonioRaw) continue;
+        
+        rows.push([dateISO, dateISO, fund, parsed.patrimonioRaw, src]);
+        fonteSet.add(src); 
+        msg.markRead();
+      } catch(e) {
+        console.log('BTG SUB error', e && e.message);
+      }
+    }
+  }
+  
+  if (rows.length){
+    const start = shSub.getLastRow()+1;
+    shSub.getRange(start,1,rows.length,rows[0].length).setValues(rows);
+    shSub.getRange(start,4,rows.length,1).setNumberFormat('@');
+    shSub.getRange(start,1,rows.length,2).setNumberFormat('@'); // Keep dates as strings
+    sortByColAsc_(shSub,1);
+    console.log('BTG SUB appended', rows.length);
+  }
+  console.log('BTG SUB end');
+}
+
+function parseBTGCarteiraXlsx_(attachment){
+  const file = importXlsxToSheetFile_(attachment); 
+  if (!file||!file.id) return null;
+  try{
+    const sh = SpreadsheetApp.openById(file.id).getSheets()[0];
+    sh.getRange(1,1,sh.getMaxRows(),sh.getMaxColumns()).breakApart();
+    const vals = sh.getDataRange().getDisplayValues();
+    
+    // Look for PATRIMÔNIO row
+    let rowIdx=-1;
+    for (let r=0;r<vals.length;r++){
+      const a = norm(vals[r][0]||'');
+      if (a.includes('PATRIMONIO')) { 
+        rowIdx=r; 
+        console.log('BTG found PATRIMÔNIO at row', r+1);
+        break; 
+      }
+    }
+    
+    if (rowIdx<0 || rowIdx+1>=vals.length) return null;
+    const patrimonioRaw = String(vals[rowIdx+1][0]||'').trim();
+    return { patrimonioRaw };
+  } finally { 
+    trashFile_(file.id); 
+  }
+}
+
+/* ================= BTG CLASSE ================= */
+function ingestBtgCarteiraClasse(){
+  console.log('BTG CLASSE start');
+  const ss = SpreadsheetApp.openById(CFG.MASTER_SPREADSHEET_ID);
+  const sh = ensureSheet_(ss, CFG.SHEET_CLASS, [
+    'Subject Date','Report Date','Fund',
+    'Fundo DI Bruto','Direito Creditório','Total Liquidação','Ajuste','Fees detectados','Fonte'
+  ]);
+  const fonteSet = getExistingFonteSet_(sh, 9);
+  let rows=[];
+  
+  for (const msg of iterMessagesByAnyLabel_(CFG_BTG.LABELS_CLASS)){
+    const subj = msg.getSubject()||'';
+    const dateISO = extractBtgSubjectDate_(subj);  // Get date from subject
+    const fund = extractBtgSubjectFund_(subj);     // Get fund from subject
+    
+    if (!dateISO) {
+      console.log('BTG CLASSE skip - no date in subject:', subj);
+      continue;
+    }
+    
+    for (const att of msg.getAttachments({includeInlineImages:false, includeAttachments:true})) {
+      const name = att.getName(); 
+      if (!CFG_BTG.RX_XLSX.test(name)) continue;
+      
+      // Check if it's a CLASSE file
+      const isClasseFile = name.toLowerCase().includes('classe');
+      if (!isClasseFile) {
+        console.log('BTG CLASSE skip - not a CLASSE file:', name);
+        continue;
+      }
+      
+      const src = `${msg.getDate().toISOString().slice(0,10)} | ${name}`;
+      if (fonteSet.has(src)) continue;
+      
+      console.log('BTG CLASSE parse', {subject: subj, name, dateISO, fund});
+      
+      try {
+        const parsed = parseBTGCarteiraClasseXlsx_(att); 
+        if (!parsed) continue;
+        
+        rows.push([dateISO, dateISO, fund,
+          parsed.opCompRaw||'', parsed.recebiveisRaw||'', parsed.despesaRaw||'',
+          '', '', src
+        ]);
+        fonteSet.add(src); 
+        msg.markRead();
+      } catch(e) {
+        console.log('BTG CLASSE error', e && e.message);
+      }
+    }
+  }
+  
+  if (rows.length){
+    const start = sh.getLastRow()+1;
+    sh.getRange(start,1,rows.length,rows[0].length).setValues(rows);
+    sh.getRange(start,4,rows.length,5).setNumberFormat('@');
+    sh.getRange(start,1,rows.length,2).setNumberFormat('@'); // Keep dates as strings
+    sortByColAsc_(sh,1);
+    console.log('BTG CLASSE appended', rows.length);
+  }
+  console.log('BTG CLASSE end');
+}
+
+function parseBTGCarteiraClasseXlsx_(attachment){
+  const file = importXlsxToSheetFile_(attachment); 
+  if (!file||!file.id) return null;
+  try{
+    const sh = SpreadsheetApp.openById(file.id).getSheets()[0];
+    sh.getRange(1,1,sh.getMaxRows(),sh.getMaxColumns()).breakApart();
+    const vals = sh.getDataRange().getDisplayValues();
+    
+    let opCompRaw='', recebiveisRaw='', despesaRaw='';
+    for (let r=0;r<vals.length;r++){
+      const a = norm(vals[r][0]||''); 
+      const b = String(vals[r][1]||'');
+      if (!a) continue;
+      if (!opCompRaw && /OPERACAO\s+COMPROMISSADA/.test(a)) opCompRaw=b;
+      else if (!recebiveisRaw && /RECEBIVEIS/.test(a)) recebiveisRaw=b;
+      else if (!despesaRaw && /DESPESA/.test(a)) despesaRaw=b;
+      if (opCompRaw && recebiveisRaw && despesaRaw) break;
+    }
+    if (!opCompRaw && !recebiveisRaw && !despesaRaw) return null;
+    return { opCompRaw, recebiveisRaw, despesaRaw };
+  } finally { 
+    trashFile_(file.id); 
+  }
+}
+
+/* ================= BTG EXTRATO ================= */
+function ingestBtgExtratoDE(){
+  console.log('BTG EXTRATO start');
+  const ss = SpreadsheetApp.openById(CFG.MASTER_SPREADSHEET_ID);
+  const sh = ensureSheet_(ss, CFG.SHEET_EXTR, [
+    'Subject Date','Report Date','Fund',
+    'Aplicações DI','Resgate DI','Aquisição DC','Recebimento DC','Fonte'
+  ]);
+  const fonteSet = getExistingFonteSet_(sh, 8);
+  let rows = [];
+
+  for (const msg of iterMessagesByAnyLabel_(CFG_BTG.LABELS_EXTR)){
+    const subj = msg.getSubject() || '';
+    const dateISO = extractBtgSubjectDate_(subj);  // Get date from subject
+    const fund = extractBtgSubjectFund_(subj);     // Get fund from subject
+    
+    if (!dateISO) {
+      console.log('BTG EXTRATO skip - no date in subject:', subj);
+      continue;
+    }
+
+    for (const att of msg.getAttachments({includeInlineImages:false, includeAttachments:true})) {
+      const name = att.getName() || '';
+      if (!CFG_BTG.RX_XLSX.test(name)) continue;
+      
+      // Check if it's an EXTRATO file (starts with "extrato" or "mov")
+      const isExtratoFile = CFG_BTG.RX_EXTRATO.test(name);
+      if (!isExtratoFile) {
+        console.log('BTG EXTRATO skip - not an EXTRATO file:', name);
+        continue;
+      }
+
+      const src = `${msg.getDate().toISOString().slice(0,10)} | ${name}`;
+      if (fonteSet.has(src)) continue;
+
+      console.log('BTG EXTRATO parse', {subject: subj, name, dateISO, fund});
+      
+      try {
+        const parsed = parseBTGExtratoByDE_(att);
+        if (!parsed || !parsed.hitAny) continue;
+
+        rows.push([
+          dateISO, dateISO, fund,
+          parsed.aplicStr, parsed.resgStr, parsed.aquisStr, parsed.recebStr, src
+        ]);
+        fonteSet.add(src);
+        msg.markRead();
+        
+        // Also update CLASSE with ajuste if found
+        if (parsed.ajusteStr && parsed.ajusteStr !== '0.00') {
+          upsertClasseAjuste_(ss, fund, dateISO, parsed.ajusteStr, src);
+        }
+      } catch(e) {
+        console.log('BTG EXTRATO error', e && e.message);
+      }
+    }
+  }
+
+  if (rows.length){
+    const start = sh.getLastRow()+1;
+    sh.getRange(start,1,rows.length,rows[0].length).setValues(rows);
+    sh.getRange(start,4,rows.length,4).setNumberFormat('@'); // Keep values as strings
+    sh.getRange(start,1,rows.length,2).setNumberFormat('@'); // Keep dates as strings
+    sortByColAsc_(sh,1);
+    console.log('BTG EXTRATO appended', rows.length);
+  }
+  console.log('BTG EXTRATO end');
+}
+
+function parseBTGExtratoByDE_(attachment){
+  const file = importXlsxToSheetFile_(attachment);
+  if (!file || !file.id) return null;
+
+  try {
+    const sh = SpreadsheetApp.openById(file.id).getSheets()[0];
+    sh.getRange(1,1,sh.getMaxRows(),sh.getMaxColumns()).breakApart();
+    const vals = sh.getDataRange().getDisplayValues();
+
+    let sAplic = 0, sResg = 0, sAquis = 0, sRecebStage = 0, sAmort = 0;
+    let hit = false;
+
+    for (let r = 0; r < vals.length; r++){
+      const d = norm(vals[r][3] || '');   // Col D: descrição
+      const e = String(vals[r][4] || ''); // Col E: valor
+      const l = norm(vals[r][11] || '');  // Col L: "Payment stage"
+      if (!d || !e) continue;
+
+      const v = parseNumLoose_(e);
+      if (v === null) continue;
+
+      if (/APLICAC(A|Ã)O\s+SELIC\s+EM\s+LTN/.test(d)) { 
+        sAplic += v; hit = true; 
+        console.log('BTG EXTRATO found Aplicação:', v);
+        continue; 
+      }
+      if (/RESGATE.*LFT/.test(d)) { 
+        sResg += v; hit = true; 
+        console.log('BTG EXTRATO found Resgate:', v);
+        continue; 
+      }
+      if (/LIBERAC(A|Ã)O\b/.test(d)) { 
+        sAquis += v; hit = true; 
+        console.log('BTG EXTRATO found Liberação:', v);
+        continue; 
+      }
+      if (/LIQ\.?\s*DE\s*PARCELA/.test(d) && /PAYMENT\s*STAGE/.test(l)) {
+        sRecebStage += v; hit = true; 
+        console.log('BTG EXTRATO found Liq de Parcela:', v);
+        continue;
+      }
+      if (/AMORT\.?\s*DE\s*PARCELA/.test(d)) { 
+        sAmort += v; hit = true; 
+        console.log('BTG EXTRATO found Amort de Parcela:', v);
+        continue; 
+      }
+    }
+
+    const ajuste = sAmort + sRecebStage;
+
+    return {
+      hitAny: hit,
+      aplicStr : numToDot2_(sAplic),
+      resgStr  : numToDot2_(sResg),
+      aquisStr : numToDot2_(sAquis),
+      recebStr : numToDot2_(sRecebStage),
+      ajusteStr: numToDot2_(ajuste)
+    };
+  } finally {
+    try { trashFile_(file.id); } catch (_) {}
+  }
+}
+
+// Helper to parse loose number formats
+function parseNumLoose_(s){
+  const t = String(s||'').replace(/\s+/g,'').replace(/[^\d.,\-()]/g,'');
+  if (!t) return null;
+  const hasComma=t.includes(','), hasDot=t.includes('.');
+  let num;
+  if (hasComma && hasDot) num = Number(t.replace(/\./g,'').replace(',','.'));
+  else if (hasComma) num = Number(t.replace(/\./g,'').replace(',','.'));
+  else num = Number(t);
+  if (isNaN(num)) return null;
+  if (/^\(.*\)$/.test(t) || /^-/.test(t)) num = Math.abs(num);
+  return num;
+}
+
+function numToDot2_(v){ 
+  return (v||0).toFixed(2); 
+}
+
+// Upsert Ajuste in CLASSE sheet
+function upsertClasseAjuste_(ss, fund, reportDateISO, ajusteStr, fonteSrc){
+  if (!ajusteStr) return;
+  const sh = ensureSheet_(ss, CFG.SHEET_CLASS, [
+    'Subject Date','Report Date','Fund',
+    'Fundo DI Bruto','Direito Creditório','Total Liquidação','Ajuste','Fees detectados','Fonte'
+  ]);
+  const last = sh.getLastRow();
+  
+  // Look for existing row with same date and fund
+  for (let r=2; r<=last; r++){
+    const dateCell = String(sh.getRange(r,2).getDisplayValue()||'').trim();
+    const fundCell = String(sh.getRange(r,3).getDisplayValue()||'').trim();
+    if (dateCell === reportDateISO && fundCell === fund){
+      sh.getRange(r,7).setValue(ajusteStr); // Update Ajuste column
+      console.log('BTG updated Ajuste for', fund, reportDateISO);
+      return;
+    }
+  }
+  
+  // If not found, create new row
+  const row = [reportDateISO, reportDateISO, fund, '', '', '', ajusteStr, '', fonteSrc];
+  const start = last+1;
+  sh.getRange(start,1,1,row.length).setValues([row]);
+  sh.getRange(start,4,1,5).setNumberFormat('@');
+  sh.getRange(start,1,1,2).setNumberFormat('@');
+  sortByColAsc_(sh,1);
+  console.log('BTG added new CLASSE row with Ajuste for', fund, reportDateISO);
+}

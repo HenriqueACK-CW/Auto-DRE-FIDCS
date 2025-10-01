@@ -1,0 +1,36 @@
+# Node modules
+node_modules/
+
+# Environment variables
+.env
+.env.local
+
+# IDE files
+.vscode/
+.idea/
+*.sublime-*
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Logs
+logs/
+*.log
+npm-debug.log*
+
+# Clasp
+.clasprc.json
+
+# Temporary files
+*.tmp
+*.temp
+*.bak
+
+# Build outputs
+dist/
+build/
+
+# Local configuration
+config.local.json
+settings.local.json

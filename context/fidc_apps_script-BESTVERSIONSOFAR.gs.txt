@@ -1,0 +1,803 @@
+/**
+ * FIDCS Gmail Scraper - CloudWalk Antecipation Data Processor
+ * 
+ * This script automatically processes Gmail emails labeled "Antecipation" from different
+ * fund administrators (Genial, BTG, Vert, Bradesco) and extracts financial data to
+ * consolidate in Google Sheets.
+ * 
+ * Author: Claude
+ * Version: 1.0
+ * Last Updated: 2025-09-17
+ */
+
+// ==================== CONFIGURATION ====================
+
+const CONFIG = {
+  // Gmail Configuration
+  GMAIL_LABEL: 'Antecipation',
+  SEARCH_DAYS_BACK: 7,
+  BATCH_SIZE: 50,
+  
+  // Drive Configuration
+  DRIVE_FOLDER_NAME: 'FIDCS_Processing',
+  TEMP_FOLDER_NAME: 'FIDCS_Temp',
+  
+  // Sheets Configuration
+  MASTER_SHEET_NAME: 'FIDCS_Consolidated_Data',
+  
+  // Fund Administrators
+  ADMINISTRATORS: {
+    BTG: {
+      patterns: ['btg', '@btgpactual.com'],
+      funds: ['pi', 'ai'],
+      processors: ['processBTGFiles']
+    },
+    GENIAL: {
+      patterns: ['genial', '@genialgestao.com.br'],
+      funds: ['kickass I', 'bigpicture I', 'bigpicture II', 'bigpicture III', 'bigpicture IV', 'akira I'],
+      processors: ['processGenialSeniorFiles', 'processGenialSubFiles']
+    },
+    VERT: {
+      patterns: ['vert', '@vertdtvm.com.br'],
+      funds: ['akira II'],
+      processors: ['processVertFiles']
+    },
+    BRADESCO: {
+      patterns: ['bradesco', '@bradesco.com.br'],
+      funds: ['bela'],
+      processors: ['processBradescoFiles']
+    }
+  },
+  
+  // Required Data Fields
+  REQUIRED_FIELDS: [
+    'patrimonio_total_sub_carteira',
+    'direitos_creditorios_total_liquidar',
+    'ajustes_direitos_creditorios',
+    'aquisicoes_direitos_creditorios',
+    'liquidacao_direitos_creditorios',
+    'valor_bruto_fundo_renda_fixa',
+    'aplicacao_fundo_di',
+    'resgate_fundo_di'
+  ]
+};
+
+// ==================== MAIN FUNCTIONS ====================
+
+/**
+ * Main function to process Gmail emails and extract FIDCS data
+ */
+function processAntecipationEmails() {
+  try {
+    Logger.log('Starting FIDCS Gmail Scraper...');
+    
+    // Initialize folders
+    const folders = initializeFolders();
+    
+    // Get or create master sheet
+    const masterSheet = getMasterSheet();
+    
+    // Search for antecipation emails
+    const emails = searchAntecipationEmails();
+    Logger.log(`Found ${emails.length} emails to process`);
+    
+    // Process emails by administrator
+    const processedData = [];
+    
+    for (const email of emails) {
+      try {
+        const administrator = identifyAdministrator(email);
+        if (!administrator) {
+          Logger.log(`Could not identify administrator for email: ${email.getSubject()}`);
+          continue;
+        }
+        
+        Logger.log(`Processing ${administrator} email: ${email.getSubject()}`);
+        
+        // Process attachments
+        const emailData = processEmailAttachments(email, administrator, folders);
+        if (emailData && emailData.length > 0) {
+          processedData.push(...emailData);
+        }
+        
+      } catch (error) {
+        Logger.log(`Error processing email ${email.getSubject()}: ${error.message}`);
+      }
+    }
+    
+    // Consolidate and write to sheets
+    if (processedData.length > 0) {
+      consolidateDataToSheet(masterSheet, processedData);
+      Logger.log(`Successfully processed ${processedData.length} records`);
+    } else {
+      Logger.log('No data extracted from emails');
+    }
+    
+    // Cleanup temp files
+    cleanupTempFiles(folders.tempFolder);
+    
+    Logger.log('FIDCS Gmail Scraper completed successfully');
+    
+  } catch (error) {
+    Logger.log(`Critical error in processAntecipationEmails: ${error.message}`);
+    throw error;
+  }
+}
+
+/**
+ * Search Gmail for antecipation labeled emails
+ */
+function searchAntecipationEmails() {
+  try {
+    const label = GmailApp.getUserLabelByName(CONFIG.GMAIL_LABEL);
+    if (!label) {
+      throw new Error(`Gmail label "${CONFIG.GMAIL_LABEL}" not found`);
+    }
+    
+    // Search for emails in the last N days with attachments
+    const searchDate = new Date();
+    searchDate.setDate(searchDate.getDate() - CONFIG.SEARCH_DAYS_BACK);
+    const dateStr = Utilities.formatDate(searchDate, Session.getScriptTimeZone(), 'yyyy/MM/dd');
+    
+    const searchQuery = `label:"${CONFIG.GMAIL_LABEL}" has:attachment after:${dateStr}`;
+    Logger.log(`Gmail search query: ${searchQuery}`);
+    
+    const threads = GmailApp.search(searchQuery);
+    const emails = [];
+    
+    // Collect all emails from threads
+    for (const thread of threads) {
+      const messages = thread.getMessages();
+      for (const message of messages) {
+        // Only process messages with attachments from workdays
+        if (message.getAttachments().length > 0 && isWorkday(message.getDate())) {
+          emails.push(message);
+        }
+      }
+    }
+    
+    // Sort by date (newest first)
+    emails.sort((a, b) => b.getDate() - a.getDate());
+    
+    return emails.slice(0, CONFIG.BATCH_SIZE); // Limit batch size
+    
+  } catch (error) {
+    Logger.log(`Error searching Gmail: ${error.message}`);
+    throw error;
+  }
+}
+
+/**
+ * Identify which administrator sent the email
+ */
+function identifyAdministrator(email) {
+  const sender = email.getFrom().toLowerCase();
+  const subject = email.getSubject().toLowerCase();
+  
+  for (const [admin, config] of Object.entries(CONFIG.ADMINISTRATORS)) {
+    for (const pattern of config.patterns) {
+      if (sender.includes(pattern.toLowerCase()) || subject.includes(pattern.toLowerCase())) {
+        return admin;
+      }
+    }
+  }
+  
+  return null;
+}
+
+/**
+ * Process email attachments based on administrator
+ */
+function processEmailAttachments(email, administrator, folders) {
+  try {
+    const attachments = email.getAttachments();
+    if (attachments.length === 0) return [];
+    
+    const emailDate = email.getDate();
+    const processedData = [];
+    
+    Logger.log(`Processing ${attachments.length} attachments for ${administrator}`);
+    
+    for (const attachment of attachments) {
+      const filename = attachment.getName();
+      const contentType = attachment.getContentType();
+      
+      // Skip non-relevant files
+      if (!isRelevantFile(filename, contentType)) {
+        Logger.log(`Skipping irrelevant file: ${filename}`);
+        continue;
+      }
+      
+      try {
+        // Save attachment to temp folder using Drive API v3
+        const tempFile = saveAttachmentToDrive(attachment, folders.tempFolder);
+        Logger.log(`Saved attachment: ${filename} as ${tempFile.getName()}`);
+        
+        // Process based on administrator
+        const extractedData = processFileByAdministrator(tempFile, administrator, emailDate);
+        if (extractedData) {
+          processedData.push(extractedData);
+        }
+        
+        // Move processed file to main folder
+        tempFile.moveTo(folders.mainFolder);
+        
+      } catch (error) {
+        Logger.log(`Error processing attachment ${filename}: ${error.message}`);
+      }
+    }
+    
+    return processedData;
+    
+  } catch (error) {
+    Logger.log(`Error processing email attachments: ${error.message}`);
+    return [];
+  }
+}
+
+/**
+ * Save Gmail attachment to Drive using API v3 (FIXED VERSION)
+ */
+function saveAttachmentToDrive(attachment, folder) {
+  try {
+    // Prepare file metadata
+    const fileMetadata = {
+      'name': attachment.getName(),
+      'parents': [folder.getId()]
+    };
+    
+    // Create file using Drive API v3 - CORRECT METHOD
+    const file = Drive.Files.create(
+      fileMetadata,
+      attachment.copyBlob()
+    );
+    
+    // Return DriveApp.File object for further processing
+    return DriveApp.getFileById(file.id);
+    
+  } catch (error) {
+    Logger.log(`Error saving attachment using Drive API v3: ${error.message}`);
+    
+    // Fallback to DriveApp method
+    try {
+      return folder.createFile(attachment);
+    } catch (fallbackError) {
+      Logger.log(`Fallback method also failed: ${fallbackError.message}`);
+      throw new Error(`Could not save attachment: ${attachment.getName()}`);
+    }
+  }
+}
+
+/**
+ * Process file based on administrator type
+ */
+function processFileByAdministrator(file, administrator, emailDate) {
+  const filename = file.getName().toLowerCase();
+  const fundName = extractFundName(filename);
+  
+  switch (administrator) {
+    case 'BTG':
+      return processBTGFile(file, fundName, emailDate);
+      
+    case 'GENIAL':
+      // Genial sends both senior and sub files
+      if (filename.includes('sub') || filename.includes('subordinada')) {
+        return processGenialSubFile(file, fundName, emailDate);
+      } else {
+        return processGenialSeniorFile(file, fundName, emailDate);
+      }
+      
+    case 'VERT':
+      return processVertFile(file, fundName, emailDate);
+      
+    case 'BRADESCO':
+      return processBradescoFile(file, fundName, emailDate);
+      
+    default:
+      Logger.log(`Unknown administrator: ${administrator}`);
+      return null;
+  }
+}
+
+// ==================== ADMINISTRATOR-SPECIFIC PROCESSORS ====================
+
+/**
+ * Process BTG files - Extract from extrato file
+ */
+function processBTGFile(file, fundName, emailDate) {
+  try {
+    const data = extractDataFromExcel(file);
+    if (!data || data.length === 0) return null;
+    
+    const result = {
+      date: Utilities.formatDate(emailDate, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
+      fund_name: fundName || 'BTG_' + extractFundFromFilename(file.getName()),
+      administrator: 'BTG',
+      source_file: file.getName()
+    };
+    
+    // Process BTG extrato data
+    // Look for specific patterns in BTG files
+    for (const row of data) {
+      if (!row || row.length === 0) continue;
+      
+      const rowText = row.join(' ').toLowerCase();
+      
+      // Extract payment stage liquidations (column L check)
+      if (rowText.includes('liq de parcela') && row[11] === 'payment stage') {
+        result.liquidacao_direitos_creditorios = cleanNumericValue(row[1] || row[2]);
+      }
+      
+      // Extract reversals (adjustments)
+      if (rowText.includes('amort. de parcela') || rowText.includes('payment stage')) {
+        result.ajustes_direitos_creditorios = cleanNumericValue(row[1] || row[2]);
+      }
+      
+      // Extract acquisitions (liberação = cessão de direitos creditórios)
+      if (rowText.includes('liberação')) {
+        result.aquisicoes_direitos_creditorios = cleanNumericValue(row[1] || row[2]);
+      }
+      
+      // Extract DI fund applications/redemptions
+      if (rowText.includes('aplicação') && rowText.includes('ltn')) {
+        result.aplicacao_fundo_di = cleanNumericValue(row[1] || row[2]);
+      }
+      if (rowText.includes('resgate')) {
+        result.resgate_fundo_di = cleanNumericValue(row[1] || row[2]);
+      }
+    }
+    
+    return result;
+    
+  } catch (error) {
+    Logger.log(`Error processing BTG file: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Process Genial Senior files - Extract from extrato and fechamento carteira
+ */
+function processGenialSeniorFile(file, fundName, emailDate) {
+  try {
+    const data = extractDataFromExcel(file);
+    if (!data || data.length === 0) return null;
+    
+    const result = {
+      date: Utilities.formatDate(emailDate, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
+      fund_name: fundName || 'GENIAL_SENIOR_' + extractFundFromFilename(file.getName()),
+      administrator: 'GENIAL_SENIOR',
+      source_file: file.getName()
+    };
+    
+    // Process Genial senior data
+    for (const row of data) {
+      if (!row || row.length === 0) continue;
+      
+      const rowText = row.join(' ').toLowerCase();
+      
+      // Extract from fechamento carteira (not analítico)
+      if (rowText.includes('direitos creditórios')) {
+        result.direitos_creditorios_total_liquidar = cleanNumericValue(row[1] || row[2]);
+      }
+      if (rowText.includes('valor bruto') && rowText.includes('fundo di')) {
+        result.valor_bruto_fundo_renda_fixa = cleanNumericValue(row[1] || row[2]);
+      }
+      if (rowText.includes('total a liquidar')) {
+        result.direitos_creditorios_total_liquidar = cleanNumericValue(row[1] || row[2]);
+      }
+      if (rowText.includes('ajustes')) {
+        result.ajustes_direitos_creditorios = cleanNumericValue(row[1] || row[2]);
+      }
+      
+      // Extract from extrato (ignore wrong adjustment values)
+      if (rowText.includes('aplicações') && rowText.includes('fundo di')) {
+        result.aplicacao_fundo_di = cleanNumericValue(row[1] || row[2]);
+      }
+      if (rowText.includes('resgate') && rowText.includes('fundo di')) {
+        result.resgate_fundo_di = cleanNumericValue(row[1] || row[2]);
+      }
+    }
+    
+    return result;
+    
+  } catch (error) {
+    Logger.log(`Error processing Genial Senior file: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Process Genial Sub files - Extract patrimônio from .xlsx with same name as .pdf
+ */
+function processGenialSubFile(file, fundName, emailDate) {
+  try {
+    const data = extractDataFromExcel(file);
+    if (!data || data.length === 0) return null;
+    
+    const result = {
+      date: Utilities.formatDate(emailDate, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
+      fund_name: fundName || 'GENIAL_SUB_' + extractFundFromFilename(file.getName()),
+      administrator: 'GENIAL_SUB',
+      source_file: file.getName()
+    };
+    
+    // Look for patrimônio da sub specifically
+    for (const row of data) {
+      if (!row || row.length === 0) continue;
+      
+      const rowText = row.join(' ').toLowerCase();
+      
+      if (rowText.includes('patrimônio') && (rowText.includes('sub') || rowText.includes('fechamento'))) {
+        result.patrimonio_total_sub_carteira = cleanNumericValue(row[1] || row[2]);
+        break; // Found what we need
+      }
+    }
+    
+    return result;
+    
+  } catch (error) {
+    Logger.log(`Error processing Genial Sub file: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Process Vert files - Need to determine patterns
+ */
+function processVertFile(file, fundName, emailDate) {
+  try {
+    // TODO: Implement based on Vert email patterns
+    Logger.log(`Processing Vert file: ${file.getName()}`);
+    
+    const result = {
+      date: Utilities.formatDate(emailDate, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
+      fund_name: fundName || 'VERT_' + extractFundFromFilename(file.getName()),
+      administrator: 'VERT',
+      source_file: file.getName()
+    };
+    
+    // Add Vert-specific processing logic here
+    return result;
+    
+  } catch (error) {
+    Logger.log(`Error processing Vert file: ${error.message}`);
+    return null;
+  }
+}
+
+/**
+ * Process Bradesco files - Not implemented yet
+ */
+function processBradescoFile(file, fundName, emailDate) {
+  try {
+    Logger.log(`Processing Bradesco file: ${file.getName()} - Not yet implemented`);
+    
+    const result = {
+      date: Utilities.formatDate(emailDate, Session.getScriptTimeZone(), 'yyyy-MM-dd'),
+      fund_name: fundName || 'BRADESCO_' + extractFundFromFilename(file.getName()),
+      administrator: 'BRADESCO',
+      source_file: file.getName()
+    };
+    
+    // TODO: Implement when Bradesco emails start arriving
+    return result;
+    
+  } catch (error) {
+    Logger.log(`Error processing Bradesco file: ${error.message}`);
+    return null;
+  }
+}
+
+// ==================== UTILITY FUNCTIONS ====================
+
+/**
+ * Initialize Drive folders
+ */
+function initializeFolders() {
+  try {
+    const root = DriveApp.getRootFolder();
+    
+    // Get or create main folder
+    let mainFolder;
+    const mainFolders = root.getFoldersByName(CONFIG.DRIVE_FOLDER_NAME);
+    if (mainFolders.hasNext()) {
+      mainFolder = mainFolders.next();
+    } else {
+      mainFolder = root.createFolder(CONFIG.DRIVE_FOLDER_NAME);
+    }
+    
+    // Get or create temp folder
+    let tempFolder;
+    const tempFolders = mainFolder.getFoldersByName(CONFIG.TEMP_FOLDER_NAME);
+    if (tempFolders.hasNext()) {
+      tempFolder = tempFolders.next();
+    } else {
+      tempFolder = mainFolder.createFolder(CONFIG.TEMP_FOLDER_NAME);
+    }
+    
+    return { mainFolder, tempFolder };
+    
+  } catch (error) {
+    Logger.log(`Error initializing folders: ${error.message}`);
+    throw error;
+  }
+}
+
+/**
+ * Get or create master consolidation sheet
+ */
+function getMasterSheet() {
+  try {
+    let spreadsheet;
+    
+    // Try to find existing spreadsheet
+    const files = DriveApp.getFilesByName(CONFIG.MASTER_SHEET_NAME);
+    if (files.hasNext()) {
+      spreadsheet = SpreadsheetApp.open(files.next());
+    } else {
+      // Create new spreadsheet
+      spreadsheet = SpreadsheetApp.create(CONFIG.MASTER_SHEET_NAME);
+    }
+    
+    let sheet = spreadsheet.getActiveSheet();
+    
+    // Setup headers if empty
+    if (sheet.getRange(1, 1).getValue() === '') {
+      const headers = [
+        'Date',
+        'Fund Name',
+        'Administrator', 
+        'Patrimônio Total Sub Carteira',
+        'Direitos Creditórios Total a Liquidar',
+        'Ajustes Direitos Creditórios',
+        'Aquisições Direitos Creditórios', 
+        'Liquidação Direitos Creditórios',
+        'Valor Bruto Fundo Renda Fixa',
+        'Aplicação Fundo DI',
+        'Resgate Fundo DI',
+        'Source File',
+        'Processed At'
+      ];
+      
+      sheet.getRange(1, 1, 1, headers.length).setValues([headers]);
+      sheet.getRange(1, 1, 1, headers.length).setFontWeight('bold');
+    }
+    
+    return sheet;
+    
+  } catch (error) {
+    Logger.log(`Error getting master sheet: ${error.message}`);
+    throw error;
+  }
+}
+
+/**
+ * Extract data from Excel file
+ */
+function extractDataFromExcel(file) {
+  try {
+    const blob = file.getBlob();
+    const data = [];
+    
+    // For Excel files, convert to sheets and read
+    if (file.getName().toLowerCase().endsWith('.xlsx') || file.getName().toLowerCase().endsWith('.xls')) {
+      // Convert Excel to Google Sheets temporarily
+      const tempSheet = DriveApp.createFile(blob.setName('temp_' + Date.now()));
+      const sheets = SpreadsheetApp.open(tempSheet);
+      const sheet = sheets.getActiveSheet();
+      
+      // Get all data
+      const range = sheet.getDataRange();
+      const values = range.getValues();
+      
+      // Cleanup temp file
+      DriveApp.getFileById(sheets.getId()).setTrashed(true);
+      
+      return values;
+    }
+    
+    return data;
+    
+  } catch (error) {
+    Logger.log(`Error extracting Excel data: ${error.message}`);
+    return [];
+  }
+}
+
+/**
+ * Check if file is relevant for processing
+ */
+function isRelevantFile(filename, contentType) {
+  const name = filename.toLowerCase();
+  const type = contentType.toLowerCase();
+  
+  // Accept Excel files and PDFs
+  return (name.endsWith('.xlsx') || name.endsWith('.xls') || name.endsWith('.pdf')) ||
+         (type.includes('excel') || type.includes('spreadsheet') || type.includes('pdf'));
+}
+
+/**
+ * Check if date is a workday
+ */
+function isWorkday(date) {
+  const dayOfWeek = date.getDay();
+  return dayOfWeek >= 1 && dayOfWeek <= 5; // Monday to Friday
+}
+
+/**
+ * Extract fund name from filename or content
+ */
+function extractFundName(filename) {
+  const name = filename.toLowerCase();
+  
+  // Look for known fund patterns
+  if (name.includes('akira')) return name.includes('ii') ? 'Akira II' : 'Akira I';
+  if (name.includes('bigpicture') || name.includes('big picture')) {
+    if (name.includes('iii')) return 'Big Picture III';
+    if (name.includes('ii')) return 'Big Picture II';
+    if (name.includes('iv')) return 'Big Picture IV';
+    return 'Big Picture I';
+  }
+  if (name.includes('kickass')) return 'Kickass I';
+  if (name.includes('ai')) return 'AI';
+  if (name.includes('pi')) return 'PI';
+  if (name.includes('bela')) return 'Bela';
+  
+  return null;
+}
+
+/**
+ * Extract fund identifier from filename
+ */
+function extractFundFromFilename(filename) {
+  const name = filename.toLowerCase().replace(/[^a-z0-9]/g, '_');
+  return name.substring(0, 30); // Limit length
+}
+
+/**
+ * Clean and convert numeric values
+ */
+function cleanNumericValue(value) {
+  if (!value) return '';
+  
+  let cleanValue = value.toString()
+    .replace(/[^\d.,-]/g, '') // Remove non-numeric except decimals and separators
+    .replace(/,/g, '.') // Convert comma decimals to dots
+    .replace(/\.(?=.*\.)/g, ''); // Remove thousand separators, keep only last dot
+  
+  // Ensure no negative values as requested
+  cleanValue = cleanValue.replace(/-/g, '');
+  
+  return cleanValue;
+}
+
+/**
+ * Consolidate processed data to sheet
+ */
+function consolidateDataToSheet(sheet, processedData) {
+  try {
+    const timestamp = new Date();
+    
+    for (const record of processedData) {
+      // Check if record already exists (same date + fund + admin)
+      const existingRow = findExistingRecord(sheet, record.date, record.fund_name, record.administrator);
+      
+      const rowData = [
+        record.date,
+        record.fund_name,
+        record.administrator,
+        record.patrimonio_total_sub_carteira || '',
+        record.direitos_creditorios_total_liquidar || '',
+        record.ajustes_direitos_creditorios || '',
+        record.aquisicoes_direitos_creditorios || '',
+        record.liquidacao_direitos_creditorios || '',
+        record.valor_bruto_fundo_renda_fixa || '',
+        record.aplicacao_fundo_di || '',
+        record.resgate_fundo_di || '',
+        record.source_file || '',
+        timestamp
+      ];
+      
+      if (existingRow > 0) {
+        // Update existing record
+        sheet.getRange(existingRow, 1, 1, rowData.length).setValues([rowData]);
+        Logger.log(`Updated existing record at row ${existingRow}`);
+      } else {
+        // Add new record
+        sheet.appendRow(rowData);
+        Logger.log(`Added new record for ${record.fund_name} - ${record.date}`);
+      }
+    }
+    
+  } catch (error) {
+    Logger.log(`Error consolidating data to sheet: ${error.message}`);
+    throw error;
+  }
+}
+
+/**
+ * Find existing record in sheet
+ */
+function findExistingRecord(sheet, date, fundName, administrator) {
+  try {
+    const data = sheet.getDataRange().getValues();
+    
+    for (let i = 1; i < data.length; i++) { // Skip header
+      if (data[i][0] === date && 
+          data[i][1] === fundName && 
+          data[i][2] === administrator) {
+        return i + 1; // Return 1-based row number
+      }
+    }
+    
+    return 0; // Not found
+    
+  } catch (error) {
+    Logger.log(`Error finding existing record: ${error.message}`);
+    return 0;
+  }
+}
+
+/**
+ * Cleanup temporary files
+ */
+function cleanupTempFiles(tempFolder) {
+  try {
+    const files = tempFolder.getFiles();
+    const cutoffDate = new Date();
+    cutoffDate.setHours(cutoffDate.getHours() - 24); // Keep files less than 24 hours
+    
+    while (files.hasNext()) {
+      const file = files.next();
+      if (file.getDateCreated() < cutoffDate) {
+        file.setTrashed(true);
+        Logger.log(`Cleaned up temp file: ${file.getName()}`);
+      }
+    }
+    
+  } catch (error) {
+    Logger.log(`Error cleaning up temp files: ${error.message}`);
+  }
+}
+
+// ==================== TRIGGER SETUP ====================
+
+/**
+ * Setup daily trigger to run the scraper
+ */
+function setupDailyTrigger() {
+  try {
+    // Delete existing triggers
+    const triggers = ScriptApp.getProjectTriggers();
+    for (const trigger of triggers) {
+      if (trigger.getHandlerFunction() === 'processAntecipationEmails') {
+        ScriptApp.deleteTrigger(trigger);
+      }
+    }
+    
+    // Create new daily trigger (runs at 9 AM on workdays)
+    ScriptApp.newTrigger('processAntecipationEmails')
+      .timeBased()
+      .everyDays(1)
+      .atHour(9)
+      .create();
+      
+    Logger.log('Daily trigger setup completed');
+    
+  } catch (error) {
+    Logger.log(`Error setting up trigger: ${error.message}`);
+  }
+}
+
+/**
+ * Manual test function
+ */
+function testScraper() {
+  try {
+    Logger.log('Running manual test...');
+    processAntecipationEmails();
+  } catch (error) {
+    Logger.log(`Test failed: ${error.message}`);
+  }
+}

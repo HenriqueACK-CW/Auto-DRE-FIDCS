@@ -1,0 +1,544 @@
+/**
+ * CloudWalk FIDC ingestion — Genial only (no BTG)
+ * Strings only. Merged-cells safe. Dedup by "Fonte".
+ * Run ingestAll().
+ */
+
+const CFG = {
+  MASTER_SPREADSHEET_ID: SpreadsheetApp.getActive().getId(),
+  LABEL: 'antecipation',
+  LOOKBACK_DAYS: 8,
+  MAX_THREADS_PER_RUN: 150,
+  SENDER: 'custodia.fidc@genial.com.vc',
+
+  // SUB markers and layout
+  SUB_MARK_CELL_PRIMARY: 'I7',
+  SUB_MARK_CELL_FALLBACK: 'H7',
+  SUB_MARK_TEXT: 'SUBORDINADA',
+  SUB_FALLBACK_ROW: 36,
+  SUB_VALUE_COL: 'BO',
+
+  // CLASSE markers and layout
+  CLASSE_MARK_CELL_PRIMARY: 'I7',
+  CLASSE_MARK_CELL_FALLBACK: 'H7',
+  CLASSE_MARK_TEXT: 'CLASSE',
+
+  // Sheet names
+  SHEET_SUB: 'Fechamento_SUBCLASSE',
+  SHEET_CLASS: 'Fechamento_CLASSE',
+  SHEET_EXTR: 'Extrato',
+};
+
+/* ================= Entrypoint ================= */
+function ingestAll(){
+  console.log('INGEST start');
+  ingestSubOnly();
+  ingestClasseOnly();
+  ingestExtratoRows();
+  console.log('INGEST end - Consolidating');
+  consolidateFundDate();
+  console.log('Consolidation end');
+}
+
+/* ================= SUB ================= */
+function ingestSubOnly(){
+  console.log('SUB start');
+  const ss = SpreadsheetApp.openById(CFG.MASTER_SPREADSHEET_ID);
+  const sh = ensureSheet_(ss, CFG.SHEET_SUB, [
+    'Subject Date','Report Date','Fund','Patrimônio Fechamento (Subclasse)','Fonte'
+  ]);
+  const fonteSet = getExistingFonteSet_(sh, 5); // col 5 = Fonte
+
+  const rows = [];
+  let msgCount=0, attSeen=0, attKept=0;
+
+  for (const msg of iterMessages_()){
+    msgCount++;
+    const subj = msg.getSubject() || '';
+    const subjectDate = subjectDateISO_(subj);
+    const fund = fundFromSubject_(subj);
+    for (const att of msg.getAttachments({ includeInlineImages:false, includeAttachments:true })) {
+      attSeen++;
+      const name = att.getName();
+      const isXlsx = /\.(xlsx|xlsm|xls)$/i.test(name);
+      const correctName = /^RelatorioComposicaoCarteira_Fechamento_/i.test(name);
+      if (!(isXlsx && correctName)) continue;
+
+      const reportDate = (name.match(/\d{4}-\d{2}-\d{2}/)||[''])[0] || '';
+      const src = `${msg.getDate().toISOString().slice(0,10)} | ${name}`;
+      if (fonteSet.has(src)) { console.log('SUB skip by Fonte', src); continue; }
+
+      console.log('SUB parse', {from: msg.getFrom(), subject: subj, name, reportDate});
+      try {
+        const out = parseSubFromXlsx_(att);
+        console.log('SUB parsed', out);
+        if (!out || !out.isSub) continue;
+
+        rows.push([subjectDate, reportDate, fund, out.patrimonioRaw, src]);
+        attKept++;
+        msg.markRead();
+        fonteSet.add(src);
+      } catch(e){ console.log('SUB error', e && e.message); }
+    }
+  }
+  if (rows.length) {
+    const start = sh.getLastRow() + 1;
+    sh.getRange(start, 1, rows.length, rows[0].length).setValues(rows);
+    sh.getRange(start, 4, rows.length, 1).setNumberFormat('@'); // keep string
+    sortByColAsc_(sh, 10); // J
+  }
+  console.log('SUB summary', {msgCount, attSeen, attKept, rows: rows.length});
+  console.log('SUB end');
+}
+
+/* ================= CLASSE ================= */
+function ingestClasseOnly(){
+  console.log('CLASSE start');
+  const ss = SpreadsheetApp.openById(CFG.MASTER_SPREADSHEET_ID);
+  const sh = ensureSheet_(ss, CFG.SHEET_CLASS, [
+    'Subject Date','Report Date','Fund',
+    'Fundo DI Bruto','Direito Creditório','Total Liquidação','Ajuste','Fees detectados','Fonte'
+  ]);
+  const fonteSet = getExistingFonteSet_(sh, 9); // col 9 = Fonte
+
+  const rows = [];
+  let msgCount=0, attSeen=0, attKept=0;
+
+  for (const msg of iterMessages_()){
+    msgCount++;
+    const subj = msg.getSubject() || '';
+    const subjectDate = subjectDateISO_(subj);
+    const fund = fundFromSubject_(subj);
+    for (const att of msg.getAttachments({ includeInlineImages:false, includeAttachments:true })) {
+      attSeen++;
+      const name = att.getName();
+      const isXlsx = /\.(xlsx|xlsm|xls)$/i.test(name);
+      const correctName = /^RelatorioComposicaoCarteira_Fechamento_/i.test(name);
+      if (!(isXlsx && correctName)) continue;
+
+      const reportDate = (name.match(/\d{4}-\d{2}-\d{2}/)||[''])[0] || '';
+      const src = `${msg.getDate().toISOString().slice(0,10)} | ${name}`;
+      if (fonteSet.has(src)) { console.log('CLASSE skip by Fonte', src); continue; }
+
+      console.log('CLASSE parse', {from: msg.getFrom(), subject: subj, name, reportDate});
+      try {
+        const out = parseClasseFromXlsx_(att);
+        console.log('CLASSE parsed', out);
+        if (!out || !out.isClasse) continue;
+
+        rows.push([subjectDate, reportDate, fund, out.fundoDIRaw, out.direitoCredRaw, out.totalLiqRaw, out.ajusteRaw, out.feesJoined, src]);
+        attKept++;
+        msg.markRead();
+        fonteSet.add(src);
+      } catch(e){ console.log('CLASSE error', e && e.message); }
+    }
+  }
+  if (rows.length) {
+    const start = sh.getLastRow() + 1;
+    sh.getRange(start, 1, rows.length, rows[0].length).setValues(rows);
+    sh.getRange(start, 4, rows.length, 5).setNumberFormat('@'); // keep strings
+    sortByColAsc_(sh, 10); // J
+  }
+  console.log('CLASSE summary', {msgCount, attSeen, attKept, rows: rows.length});
+  console.log('CLASSE end');
+}
+
+/* ================= EXTRATO (append rows, strings) ================= */
+function ingestExtratoRows(){
+  console.log('EXTRATO start');
+  const ss = SpreadsheetApp.openById(CFG.MASTER_SPREADSHEET_ID);
+  const sh = ensureSheet_(ss, CFG.SHEET_EXTR, [
+    'Subject Date','Report Date','Fund',
+    'Aplicações DI','Resgate DI','Aquisição DC','Recebimento DC','Fonte'
+  ]);
+  const fonteSet = getExistingFonteSet_(sh, 8); // col 8 = Fonte
+
+  const rows = [];
+  let msgCount=0, attSeen=0, attKept=0;
+
+  for (const msg of iterMessages_()){
+    msgCount++;
+    const subj = msg.getSubject() || '';
+    const subjectDateISO = subjectDateISO_(subj);
+    const subjectDateBR = subjectDateBR_(subj);
+    const fund = fundFromSubject_(subj);
+
+    for (const att of msg.getAttachments({ includeInlineImages:false, includeAttachments:true })) {
+      attSeen++;
+      const name = att.getName();
+      const isXlsx = /\.(xlsx|xlsm|xls)$/i.test(name);
+      const correctName = /^RelatorioExtratoContaCorrente_/i.test(name);
+      if (!(isXlsx && correctName)) continue;
+
+      const src = `${msg.getDate().toISOString().slice(0,10)} | ${name}`;
+      if (fonteSet.has(src)) { console.log('EXTRATO skip by Fonte', src); continue; }
+
+      console.log('EXTRATO parse', {from: msg.getFrom(), subject: subj, name});
+      try {
+        const p = parseExtratoXlsx_Block_(att);
+        console.log('EXTRATO parsed', p);
+        if (!p) continue;
+
+        rows.push([subjectDateISO, p.latestDateBR || subjectDateBR, fund, p.aplicDI, p.resgDI, p.aquisDC, p.recebDC, src]);
+        attKept++;
+        msg.markRead();
+        fonteSet.add(src);
+      } catch(e){ console.log('EXTRATO error', e && e.message); }
+    }
+  }
+  if (rows.length) {
+    const start = sh.getLastRow() + 1;
+    sh.getRange(start, 1, rows.length, rows[0].length).setValues(rows);
+    sh.getRange(start, 4, rows.length, 4).setNumberFormat('@'); // keep strings
+    sortByColAsc_(sh, 10); // J
+  }
+  console.log('EXTRATO summary', {msgCount, attSeen, attKept, rows: rows.length});
+  console.log('EXTRATO end');
+}
+
+/* ================= XLSX parsers (strings only) ================= */
+// SUB: unmerge; mark in I7 else H7; Patrimônio row in B == "PATRIMÔNIO FECHAMENTO" or fallback row 36; value at BO
+function parseSubFromXlsx_(attachment){
+  const file = importXlsxToSheetFile_(attachment);
+  console.log('SUB import file', file);
+  if (!file || !file.id) return null;
+  try {
+    const sh = SpreadsheetApp.openById(file.id).getSheets()[0];
+    sh.getRange(1,1,sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+
+    const mark = getMarkUpperLast_(sh, CFG.SUB_MARK_CELL_PRIMARY, CFG.SUB_MARK_CELL_FALLBACK);
+    const isSub = mark === CFG.SUB_MARK_TEXT;
+    console.log('SUB mark', {mark, isSub});
+    if (!isSub) return { isSub:false };
+
+    const vals = sh.getDataRange().getDisplayValues();
+    let rowIdx = findRowByColB_(vals, 'PATRIMONIO FECHAMENTO');
+    if (rowIdx < 0) rowIdx = CFG.SUB_FALLBACK_ROW - 1; // 0-based fallback
+    const colIdx = colLetterToIndex_(CFG.SUB_VALUE_COL) - 1;
+
+    const patrimonioRaw = (vals[rowIdx] && vals[rowIdx][colIdx]) ? String(vals[rowIdx][colIdx]) : '';
+    console.log('SUB PF', {rowIdx: rowIdx+1, col: CFG.SUB_VALUE_COL, patrimonioRaw});
+    return { isSub:true, patrimonioRaw };
+  } finally { trashFile_(file.id); }
+}
+
+// CLASSE: unmerge; mark in I7 else H7; BH17 raw; B=="Total Direito Creditório" → BO; B=="Total Liquidação:" → BA; fees/ajuste between "Descrição" and that row in BA
+function parseClasseFromXlsx_(attachment){
+  const file = importXlsxToSheetFile_(attachment);
+  console.log('CLASSE import file', file);
+  if (!file || !file.id) return null;
+  try {
+    const sh = SpreadsheetApp.openById(file.id).getSheets()[0];
+    sh.getRange(1,1,sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+
+    const mark = getMarkUpperLast_(sh, CFG.CLASSE_MARK_CELL_PRIMARY, CFG.CLASSE_MARK_CELL_FALLBACK);
+    const isClasse = mark === CFG.CLASSE_MARK_TEXT;
+    console.log('CLASSE mark', {mark, isClasse});
+    if (!isClasse) return { isClasse:false };
+
+    const fundoDIRaw = String(sh.getRange('BH17').getDisplayValue()||'');
+    const vals = sh.getDataRange().getDisplayValues();
+
+    const rowDireito = findRowByColBRegex_(vals, /TOTAL\s+DIREITO\s+CREDIT[ÓO]RIO/i);
+    const rowLiq    = findRowByColBRegex_(vals, /TOTAL\s+LIQUIDA[ÇC][AÃ]O[:]?/i);
+
+    const colBO = colLetterToIndex_('BO')-1; // Direito Creditório
+    const colBA = colLetterToIndex_('BA')-1; // Total Liquidação
+
+    const direitoCredRaw = rowDireito >= 0 ? String(vals[rowDireito][colBO]||'') : '';
+    const totalLiqRaw    = rowLiq    >= 0 ? String(vals[rowLiq][colBA]||'')    : '';
+    console.log('CLASSE rows', {rowDireito: rowDireito+1, rowLiq: rowLiq+1, direitoCredRaw, totalLiqRaw});
+
+    // find "Descrição" header above rowLiq
+    let top = -1;
+    if (rowLiq > 0){
+      for (let r=rowLiq-1; r>=0; r--){
+        if (norm(vals[r][1]).includes('DESCRICAO')) { top = r; break; }
+      }
+    }
+    let ajusteRaw = '';
+    const fees = [];
+    if (top >= 0 && rowLiq > top+1){
+      for (let r=top+1; r<rowLiq; r++){
+        const labelB = norm(vals[r][1] || '');
+        const vRaw   = String(vals[r][colBA] || '');
+        if (!vRaw) continue;
+        if (!ajusteRaw && /AJUSTE/.test(labelB)) { ajusteRaw = vRaw; continue; }
+        if (/(TAXA|EMOLUMENT|CUSTODIA|ADMINISTRACAO|REGISTRO|B3|CETIP|SELIC|IOF|IMPOSTO|TARIFA)/.test(labelB)) {
+          fees.push(`${String(vals[r][1]).toString().trim()}: ${vRaw}`);
+        }
+      }
+    }
+    console.log('CLASSE ajuste/fees', {ajusteRaw, feesCount: fees.length});
+
+    return { isClasse:true, fundoDIRaw, direitoCredRaw, totalLiqRaw, ajusteRaw, feesJoined: fees.join(' | ') };
+  } finally { trashFile_(file.id); }
+}
+
+// EXTRATO: last date in column B; labels in H; value = M else O; keep raw strings
+function parseExtratoXlsx_Block_(attachment){
+  const file = importXlsxToSheetFile_(attachment);
+  console.log('EXTRATO import file', file);
+  if (!file || !file.id) return null;
+  try {
+    const sh = SpreadsheetApp.openById(file.id).getSheets()[0];
+    sh.getRange(1,1,sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+    const vals = sh.getDataRange().getDisplayValues();
+
+    // last date in column B
+    let lastIdx=-1,lastDate=null,lastDateBR='';
+    for (let r=0; r<vals.length; r++){
+      const m = String(vals[r][1]||'').match(/\b([0-3]?\d)\/([01]?\d)\/(\d{4})\b/);
+      if (m){ const dt = new Date(+m[3], +m[2]-1, +m[1]); if (!lastDate || dt>lastDate){ lastDate=dt; lastIdx=r; lastDateBR=m[0]; } }
+    }
+    if (lastIdx < 0) { console.log('EXTRATO no date in B'); return null; }
+
+    // block down to next date
+    let end = vals.length;
+    for (let r=lastIdx+1; r<vals.length; r++){
+      if (/\b([0-3]?\d)\/([01]?\d)\/(\d{4})\b/.test(String(vals[r][1]||''))) { end=r; break; }
+    }
+    const H=7, M=12, O=14; // 0-based
+    let aplicDI='', resgDI='', aquisDC='', recebDC='';
+
+    for (let r=lastIdx; r<end; r++){
+      const label = norm(vals[r][H]||'');
+      if (!label) continue;
+      const raw = String(vals[r][M] || vals[r][O] || '');
+      if (!raw) continue;
+      if (/APLICACOES DO DIA -/.test(label)) { aplicDI=raw; continue; }
+      if (/RESGATE -/.test(label))          { resgDI =raw; continue; }
+      if (/AQUISICAO DIREITOS CREDITORIOS -/.test(label)) { aquisDC=raw; continue; }
+      if (/RECEBIMENTO DIREITOS CREDITORIOS -/.test(label)){ recebDC=raw; continue; }
+    }
+    console.log('EXTRATO raw', {lastIdx: lastIdx+1, end, lastDateBR, aplicDI, resgDI, aquisDC, recebDC});
+    return { latestDateBR:lastDateBR, aplicDI, resgDI, aquisDC, recebDC };
+  } finally { trashFile_(file.id); }
+}
+
+/* ================= Gmail iterator ================= */
+function* iterMessages_(){
+  const lbl = GmailApp.getUserLabelByName(CFG.LABEL);
+  if (!lbl) { console.log('ITER no label', CFG.LABEL); return; }
+  const cutoff = new Date(Date.now() - CFG.LOOKBACK_DAYS*24*60*60*1000);
+  const step = 200;
+  let yielded=0, scanned=0;
+  for (let start=0; yielded<CFG.MAX_THREADS_PER_RUN; start+=step){
+    const slice = lbl.getThreads(start, Math.min(step, CFG.MAX_THREADS_PER_RUN-yielded));
+    if (!slice.length) break;
+    for (const th of slice){
+      scanned++;
+      if (th.getLastMessageDate() < cutoff) { console.log('ITER cutoff', {scanned}); return; }
+      for (const msg of th.getMessages()){
+        const from = (msg.getFrom()||'').toLowerCase();
+        if (!from.includes(CFG.SENDER)) continue;
+        yielded++;
+        yield msg;
+      }
+    }
+  }
+  console.log('ITER end', {yielded, scanned});
+}
+
+/* ================= Drive helpers ================= */
+function importXlsxToSheetFile_(attachment){
+  const blob = attachment.copyBlob();
+  const title = `tmp_xlsx_${new Date().toISOString()}_${attachment.getName()}`;
+  console.log('DRIVE import', title);
+  if (Drive.Files && typeof Drive.Files.insert === 'function') {
+    return retry_(() => Drive.Files.insert({ title, mimeType: MimeType.GOOGLE_SHEETS }, blob, { convert:true }), 4);
+  } else if (Drive.Files && typeof Drive.Files.create === 'function') {
+    return retry_(() => Drive.Files.create({ name:title, mimeType: MimeType.GOOGLE_SHEETS }, blob, {}), 4);
+  }
+  throw new Error('Advanced Drive API not enabled.');
+}
+function trashFile_(id){ try{ Drive.Files.trash(id); }catch(e){ try{ Drive.Files.update({trashed:true}, id);}catch(_){}} }
+function retry_(fn, n){ let err; for(let i=0;i<n;i++){ try{ return fn(); }catch(e){ err=e; console.log('RETRY', i+1, e && e.message); Utilities.sleep(500*Math.pow(2,i)); } } throw err; }
+
+/* ================= Sheet helpers ================= */
+function ensureSheet_(ss, name, header){
+  let sh = ss.getSheetByName(name); if (!sh) sh = ss.insertSheet(name);
+  if (sh.getLastRow() === 0){ sh.getRange(1,1,1,header.length).setValues([header]); sh.setFrozenRows(1); }
+  console.log('SHEET ensure', name);
+  return sh;
+}
+function getExistingFonteSet_(sh, fonteColIndex){
+  const set = new Set();
+  const last = sh.getLastRow();
+  if (last < 2) return set;
+  const vals = sh.getRange(2, fonteColIndex, last-1, 1).getValues();
+  for (const [v] of vals){ const s = String(v||'').trim(); if (s) set.add(s); }
+  console.log('SHEET fonteSet', {sheet: sh.getName(), count: set.size});
+  return set;
+}
+
+/* ================= Parsing helpers ================= */
+function colLetterToIndex_(letters){ let n=0; for(let i=0;i<letters.length;i++) n = n*26 + (letters.charCodeAt(i)-64); return n; }
+function norm(s){ return String(s||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().trim(); }
+function findRowByColB_(matrix, target){
+  const tgt = norm(target);
+  for (let r=0; r<matrix.length; r++){ if (norm(matrix[r][1]) === tgt) return r; }
+  return -1;
+}
+function findRowByColBRegex_(matrix, rx){
+  for (let r=0; r<matrix.length; r++){ if (rx.test(norm(matrix[r][1]))) return r; }
+  return -1;
+}
+function getMarkUpperLast_(sh, primaryA1, fallbackA1){
+  const p = String(sh.getRange(primaryA1).getDisplayValue()||'').trim();
+  const f = String(sh.getRange(fallbackA1).getDisplayValue()||'').trim();
+  const chosen = p || f || '';
+  const last = chosen ? chosen.split(/\s+/).pop().toUpperCase() : '';
+  return last;
+}
+
+/* ================= Subject helpers ================= */
+function fundFromSubject_(subject){ const m = subject.match(/CLOUDWALK\s+(.*?)\s+FIDC/i); return m? m[1].trim() : ''; }
+function subjectDateISO_(subject){ const m=subject.match(/\b([0-3]?\d)\/([01]?\d)\/(\d{4})\b/); if(!m) return ''; const d=new Date(+m[3],+m[2]-1,+m[1]); return d.toISOString().slice(0,10); }
+function subjectDateBR_(subject){ const m=subject.match(/\b([0-3]?\d)\/([01]?\d)\/(\d{4})\b/); return m? m[0] : ''; }
+
+/* ================= Sorting helpers ================= */
+function sortByColAsc_(sh, col){ // 1-based
+  const last = sh.getLastRow(), lastCol = sh.getLastColumn();
+  if (last <= 1 || col > lastCol) return;
+  sh.getRange(2, 1, last-1, lastCol).sort([{column: col, ascending: true}]);
+}
+
+/* ================= CONSOLIDATION (key by column B = Report Date ISO) ================= */
+function consolidateFundDate(){
+  const ss = SpreadsheetApp.openById(CFG.MASTER_SPREADSHEET_ID);
+  const shClass = ss.getSheetByName(CFG.SHEET_CLASS);
+  const shSub   = ss.getSheetByName(CFG.SHEET_SUB);
+  const shExtr  = ss.getSheetByName(CFG.SHEET_EXTR);
+
+  const out = ensureSheet_(ss, 'Consolidado', [
+    'Report Date (B)','Fund (C)',
+    'Fundo DI Bruto','Direito Creditório','Total Liquidação','Ajuste','Fees detectados',
+    'Patrimônio Subclasse',
+    'Aplicações DI','Resgate DI','Aquisição DC','Recebimento DC',
+    'Fonte CLASSE','Fonte SUB','Fonte EXTRATO'
+  ]);
+
+  const idxClass = shClass ? indexClasseB_(shClass) : new Map();
+  const idxSub   = shSub   ? indexSubB_(shSub)     : new Map();
+  const idxExtr  = shExtr  ? indexExtrB_(shExtr)   : new Map();
+
+  const keys = new Set([...idxClass.keys(), ...idxSub.keys(), ...idxExtr.keys()]);
+  const rows = [];
+  for (const key of keys){
+    const [dateB, fund] = key.split('||');
+    const c = idxClass.get(key) || {};
+    const s = idxSub.get(key)   || {};
+    const e = idxExtr.get(key)  || {};
+    rows.push([
+      dateB, fund,
+      c.fundoDI || 'NOT FOUND',
+      c.dirCred || 'NOT FOUND',
+      c.totLiq  || 'NOT FOUND',
+      c.ajuste  || 'NOT FOUND',
+      c.fees    || 'NOT FOUND',
+      s.patrSub || 'NOT FOUND',
+      e.aplic   || 'NOT FOUND',
+      e.resg    || 'NOT FOUND',
+      e.aquis   || 'NOT FOUND',
+      e.receb   || 'NOT FOUND',
+      c.fonte   || 'NOT FOUND',
+      s.fonte   || 'NOT FOUND',
+      e.fonte   || 'NOT FOUND',
+    ]);
+  }
+
+  out.clear();
+  out.getRange(1,1,1,15).setValues([[
+    'Report Date (B)','Fund (C)','Fundo DI Bruto','Direito Creditório','Total Liquidação','Ajuste','Fees detectados','Patrimônio Subclasse','Aplicações DI','Resgate DI','Aquisição DC','Recebimento DC','Fonte CLASSE','Fonte SUB','Fonte EXTRATO'
+  ]]);
+  if (rows.length){
+    out.getRange(2,1,rows.length,rows[0].length).setValues(rows);
+    out.getRange(1,1,out.getLastRow(), out.getLastColumn()).setNumberFormat('@'); // strings
+    sortByColAsc_(out, 1);
+  }
+  console.log('CONSOLIDATE(B) rows', rows.length);
+}
+
+function indexClasseB_(sh){
+  const last = sh.getLastRow(), lastCol = sh.getLastColumn();
+  if (last < 2) return new Map();
+  const vals = sh.getRange(1,1,last,lastCol).getDisplayValues();
+  const map = new Map();
+  for (let r=1; r<vals.length; r++){
+    const row   = vals[r];
+    const fund  = String(row[2]||'').trim();   // C
+    const dateB = String(row[1]||'').trim();   // B
+    if (!fund || !dateB) continue;
+    const key = `${dateB}||${fund}`;
+    map.set(key, {
+      fundoDI: row[3] || '',
+      dirCred: row[4] || '',
+      totLiq : row[5] || '',
+      ajuste : row[6] || '',
+      fees   : row[7] || '',
+      fonte  : row[8] || '',
+    });
+  }
+  return map;
+}
+function indexSubB_(sh){
+  const last = sh.getLastRow(), lastCol = sh.getLastColumn();
+  if (last < 2) return new Map();
+  const vals = sh.getRange(1,1,last,lastCol).getDisplayValues();
+  const map = new Map();
+  for (let r=1; r<vals.length; r++){
+    const row   = vals[r];
+    const fund  = String(row[2]||'').trim();   // C
+    const dateB = String(row[1]||'').trim();   // B
+    if (!fund || !dateB) continue;
+    const key = `${dateB}||${fund}`;
+    map.set(key, {
+      patrSub: row[3] || '',
+      fonte  : row[4] || '',
+    });
+  }
+  return map;
+}
+function indexExtrB_(sh){
+  const last = sh.getLastRow(), lastCol = sh.getLastColumn();
+  if (last < 2) return new Map();
+  const vals = sh.getRange(1,1,last,lastCol).getDisplayValues();
+  const map = new Map();
+  for (let r=1; r<vals.length; r++){
+    const row   = vals[r];
+    const fund  = String(row[2]||'').trim();   // C
+    const dateB = String(row[1]||'').trim();   // B
+    if (!fund || !dateB) continue;
+    const key = `${dateB}||${fund}`;
+    map.set(key, {
+      aplic : row[3] || '',
+      resg  : row[4] || '',
+      aquis : row[5] || '',
+      receb : row[6] || '',
+      fonte : row[7] || '',
+    });
+  }
+  return map;
+}
+
+/* ================= Menu ================= */
+function onOpen(){
+  SpreadsheetApp.getUi()
+    .createMenu('FIDC')
+    .addItem('Ingest All', 'runIngestAll_')
+    .addItem('Consolidar (apenas)', 'consolidateFundDate')
+    .addToUi();
+}
+function runIngestAll_(){
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  ss.toast('Iniciando ingest…', 'FIDC', 5);
+  try {
+    ingestAll();
+    ss.toast('Concluído', 'FIDC', 5);
+  } catch (e) {
+    ss.toast('Erro: ' + e.message, 'FIDC', 10);
+    console.log('runIngestAll_ error', e);
+    throw e;
+  }
+}

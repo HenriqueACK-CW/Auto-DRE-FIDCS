@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta charset="UTF-8">
+  <title>Settings</title>
+  
+  <style>
+    body {
+      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+      padding: 20px;
+      background: #f5f5f5;
+    }
+    
+    h2 {
+      color: #333;
+      margin-bottom: 20px;
+      border-bottom: 2px solid #667eea;
+      padding-bottom: 10px;
+    }
+    
+    .setting-group {
+      background: white;
+      padding: 15px;
+      border-radius: 8px;
+      margin-bottom: 15px;
+      box-shadow: 0 2px 4px rgba(0,0,0,0.1);
+    }
+    
+    .setting-group label {
+      display: block;
+      margin-bottom: 5px;
+      color: #555;
+      font-weight: 500;
+    }
+    
+    .setting-group input,
+    .setting-group select {
+      width: 100%;
+      padding: 8px;
+      border: 1px solid #ddd;
+      border-radius: 4px;
+      font-size: 14px;
+    }
+    
+    .setting-group input:focus,
+    .setting-group select:focus {
+      outline: none;
+      border-color: #667eea;
+    }
+    
+    .checkbox-setting {
+      display: flex;
+      align-items: center;
+    }
+    
+    .checkbox-setting input {
+      width: auto;
+      margin-right: 10px;
+    }
+    
+    .button-group {
+      margin-top: 20px;
+      display: flex;
+      gap: 10px;
+    }
+    
+    button {
+      padding: 10px 20px;
+      border: none;
+      border-radius: 4px;
+      font-size: 14px;
+      cursor: pointer;
+      transition: all 0.3s ease;
+    }
+    
+    .btn-save {
+      background: #667eea;
+      color: white;
+    }
+    
+    .btn-save:hover {
+      background: #5a67d8;
+    }
+    
+    .btn-cancel {
+      background: #e0e0e0;
+      color: #333;
+    }
+    
+    .btn-cancel:hover {
+      background: #d0d0d0;
+    }
+    
+    .status {
+      padding: 10px;
+      border-radius: 4px;
+      margin-top: 10px;
+      display: none;
+    }
+    
+    .status.success {
+      background: #d4edda;
+      color: #155724;
+      border: 1px solid #c3e6cb;
+    }
+    
+    .status.error {
+      background: #f8d7da;
+      color: #721c24;
+      border: 1px solid #f5c6cb;
+    }
+  </style>
+</head>
+<body>
+  <h2>Settings</h2>
+  
+  <div class="setting-group">
+    <label for="spreadsheetId">Spreadsheet ID</label>
+    <input type="text" id="spreadsheetId" placeholder="Enter your Google Spreadsheet ID">
+  </div>
+  
+  <div class="setting-group">
+    <label for="apiEndpoint">Default API Endpoint</label>
+    <input type="text" id="apiEndpoint" placeholder="https://api.example.com">
+  </div>
+  
+  <div class="setting-group">
+    <label for="timeZone">Time Zone</label>
+    <select id="timeZone">
+      <option value="America/New_York">America/New_York</option>
+      <option value="America/Chicago">America/Chicago</option>
+      <option value="America/Denver">America/Denver</option>
+      <option value="America/Los_Angeles">America/Los_Angeles</option>
+      <option value="Europe/London">Europe/London</option>
+      <option value="Europe/Paris">Europe/Paris</option>
+      <option value="Asia/Tokyo">Asia/Tokyo</option>
+      <option value="Australia/Sydney">Australia/Sydney</option>
+    </select>
+  </div>
+  
+  <div class="setting-group">
+    <div class="checkbox-setting">
+      <input type="checkbox" id="context7Enabled" checked>
+      <label for="context7Enabled">Enable Context7 Integration</label>
+    </div>
+  </div>
+  
+  <div class="setting-group">
+    <div class="checkbox-setting">
+      <input type="checkbox" id="saveLogs">
+      <label for="saveLogs">Save Logs to Spreadsheet</label>
+    </div>
+  </div>
+  
+  <div class="setting-group">
+    <div class="checkbox-setting">
+      <input type="checkbox" id="sendErrorEmails">
+      <label for="sendErrorEmails">Send Error Email Notifications</label>
+    </div>
+  </div>
+  
+  <div class="setting-group">
+    <label for="cacheTime">Cache Duration (seconds)</label>
+    <input type="number" id="cacheTime" value="3600" min="0" max="86400">
+  </div>
+  
+  <div class="button-group">
+    <button class="btn-save" onclick="saveSettings()">Save Settings</button>
+    <button class="btn-cancel" onclick="google.script.host.close()">Cancel</button>
+  </div>
+  
+  <div id="status" class="status"></div>
+  
+  <script>
+    // Load current settings
+    document.addEventListener('DOMContentLoaded', function() {
+      google.script.run
+        .withSuccessHandler(loadSettings)
+        .withFailureHandler(function(error) {
+          console.error('Failed to load settings:', error);
+        })
+        .getConfig();
+    });
+    
+    function loadSettings(config) {
+      document.getElementById('spreadsheetId').value = config.MASTER_SPREADSHEET_ID || '';
+      document.getElementById('context7Enabled').checked = config.CONTEXT7_ENABLED !== false;
+      document.getElementById('saveLogs').checked = config.ENABLE_LOGGING !== false;
+      document.getElementById('sendErrorEmails').checked = config.SEND_ERROR_EMAILS === true;
+      document.getElementById('cacheTime').value = config.CACHE_TIME || 3600;
+    }
+    
+    function saveSettings() {
+      const settings = {
+        spreadsheetId: document.getElementById('spreadsheetId').value,
+        apiEndpoint: document.getElementById('apiEndpoint').value,
+        timeZone: document.getElementById('timeZone').value,
+        context7Enabled: document.getElementById('context7Enabled').checked,
+        saveLogs: document.getElementById('saveLogs').checked,
+        sendErrorEmails: document.getElementById('sendErrorEmails').checked,
+        cacheTime: parseInt(document.getElementById('cacheTime').value)
+      };
+      
+      // Show saving status
+      showStatus('Saving settings...', 'info');
+      
+      // Save settings via backend
+      google.script.run
+        .withSuccessHandler(onSaveSuccess)
+        .withFailureHandler(onSaveError)
+        .updateConfig({
+          MASTER_SPREADSHEET_ID: settings.spreadsheetId,
+          API_ENDPOINT: settings.apiEndpoint,
+          TIME_ZONE: settings.timeZone,
+          CONTEXT7_ENABLED: settings.context7Enabled,
+          ENABLE_LOGGING: settings.saveLogs,
+          SEND_ERROR_EMAILS: settings.sendErrorEmails,
+          CACHE_TIME: settings.cacheTime
+        });
+    }
+    
+    function onSaveSuccess() {
+      showStatus('Settings saved successfully!', 'success');
+      setTimeout(() => {
+        google.script.host.close();
+      }, 1500);
+    }
+    
+    function onSaveError(error) {
+      showStatus('Error saving settings: ' + error, 'error');
+    }
+    
+    function showStatus(message, type) {
+      const statusDiv = document.getElementById('status');
+      statusDiv.textContent = message;
+      statusDiv.className = 'status ' + type;
+      statusDiv.style.display = 'block';
+    }
+  </script>
+</body>
+</html>

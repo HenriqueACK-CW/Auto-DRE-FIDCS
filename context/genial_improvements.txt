@@ -1,0 +1,483 @@
+/* ================= IMPROVED GENIAL FUNCTIONS ================= */
+
+// Extract date from Genial email subject (e.g., "CLOUDWALK PI FIDC | Arquivos 12/09/2025")
+function extractGenialSubjectDate_(subject){
+  const m = subject.match(/\b([0-3]?\d)\/([01]?\d)\/(\d{4})\b/);
+  if(!m) return '';
+  const pad = n => ('0'+n).slice(-2);
+  return `${m[3]}-${pad(m[2])}-${pad(m[1])}`;  // Convert to ISO format
+}
+
+// Extract fund from Genial email subject
+function extractGenialSubjectFund_(subject){
+  const s = String(subject||'').toUpperCase();
+  
+  // Patterns:
+  // "CLOUDWALK PI FIDC | Arquivos..."
+  // "FIDC CLOUDWALK AI | Arquivos..."
+  // "CLOUDWALK BIG PICTURE IV FIDC..."
+  
+  // Check for specific fund names
+  if (s.includes('CLOUDWALK PI')) return 'PI';
+  if (s.includes('CLOUDWALK AI')) return 'AI';
+  if (s.includes('BIG PICTURE IV')) return 'BIG PICTURE IV';
+  if (s.includes('KICK ASS')) return 'KICK ASS';
+  if (s.includes('AKIRA')) return 'AKIRA';
+  
+  // Fallback: extract between CLOUDWALK and FIDC
+  const m = s.match(/CLOUDWALK\s+([^|]+?)(?:\s+FIDC|\s*\|)/);
+  if (m) return m[1].trim();
+  
+  return '';
+}
+
+/* ================= IMPROVED SUB (with Genial subject parsing) ================= */
+function ingestSubOnly(){
+  console.log('SUB start');
+  const ss = SpreadsheetApp.openById(CFG.MASTER_SPREADSHEET_ID);
+  const sh = ensureSheet_(ss, CFG.SHEET_SUB, [
+    'Subject Date','Report Date','Fund','Patrimônio Fechamento (Subclasse)','Fonte'
+  ]);
+  const fonteSet = getExistingFonteSet_(sh, 5);
+
+  const rows = [];
+  let msgCount=0, attSeen=0, attKept=0;
+
+  for (const msg of iterMessages_()){
+    msgCount++;
+    const subj = msg.getSubject() || '';
+    
+    // Extract date and fund from subject for Genial emails
+    const subjectDate = extractGenialSubjectDate_(subj) || subjectDateISO_(subj);
+    const fund = extractGenialSubjectFund_(subj) || fundFromSubject_(subj);
+    
+    for (const att of msg.getAttachments({ includeInlineImages:false, includeAttachments:true })) {
+      attSeen++;
+      const name = att.getName();
+      const isXlsx = /\.(xlsx|xlsm|xls)$/i.test(name);
+      const correctName = /^RelatorioComposicaoCarteira_Fechamento_/i.test(name);
+      if (!(isXlsx && correctName)) continue;
+
+      // Improved SUB detection: 
+      // Files with _XXX.xlsx or _XXXXX.xlsx (3-5 digits) are typically SUB
+      // Files with _XXXXXXX.xlsx or longer are CLASSE
+      const numericSuffix = name.match(/_(\d+)\.xlsx$/i);
+      const isSubFile = numericSuffix && numericSuffix[1].length <= 5;
+      
+      if (!isSubFile) {
+        console.log('SUB skip - appears to be CLASSE file:', name);
+        continue;
+      }
+
+      // Extract date from filename as backup
+      const reportDate = extractDateFromGenialFilename_(name) || subjectDate;
+      
+      const src = `${msg.getDate().toISOString().slice(0,10)} | ${name}`;
+      if (fonteSet.has(src)) { console.log('SUB skip by Fonte', src); continue; }
+
+      console.log('SUB parse', {subject: subj, name, subjectDate, reportDate, fund});
+      try {
+        const out = parseSubFromXlsx_(att);
+        console.log('SUB parsed', out);
+        if (!out || !out.isSub) continue;
+
+        rows.push([subjectDate, reportDate, fund, out.patrimonioRaw, src]);
+        attKept++;
+        msg.markRead();
+        fonteSet.add(src);
+      } catch(e){ console.log('SUB error', e && e.message); }
+    }
+  }
+  
+  if (rows.length) {
+    const start = sh.getLastRow() + 1;
+    sh.getRange(start, 1, rows.length, rows[0].length).setValues(rows);
+    sh.getRange(start, 4, rows.length, 1).setNumberFormat('@');
+    sh.getRange(start, 1, rows.length, 2).setNumberFormat('@'); // Keep dates as strings
+    sortByColAsc_(sh, 1);
+  }
+  console.log('SUB summary', {msgCount, attSeen, attKept, rows: rows.length});
+  console.log('SUB end');
+}
+
+/* ================= IMPROVED CLASSE (with Genial subject parsing) ================= */
+function ingestClasseOnly(){
+  console.log('CLASSE start');
+  const ss = SpreadsheetApp.openById(CFG.MASTER_SPREADSHEET_ID);
+  const sh = ensureSheet_(ss, CFG.SHEET_CLASS, [
+    'Subject Date','Report Date','Fund',
+    'Fundo DI Bruto','Direito Creditório','Total Liquidação','Ajuste','Fees detectados','Fonte'
+  ]);
+  const fonteSet = getExistingFonteSet_(sh, 9);
+
+  const rows = [];
+  let msgCount=0, attSeen=0, attKept=0;
+
+  for (const msg of iterMessages_()){
+    msgCount++;
+    const subj = msg.getSubject() || '';
+    
+    // Extract date and fund from subject for Genial emails
+    const subjectDate = extractGenialSubjectDate_(subj) || subjectDateISO_(subj);
+    const fund = extractGenialSubjectFund_(subj) || fundFromSubject_(subj);
+    
+    for (const att of msg.getAttachments({ includeInlineImages:false, includeAttachments:true })) {
+      attSeen++;
+      const name = att.getName();
+      const isXlsx = /\.(xlsx|xlsm|xls)$/i.test(name);
+      const correctName = /^RelatorioComposicaoCarteira/i.test(name);
+      if (!(isXlsx && correctName)) continue;
+
+      // Improved CLASSE detection:
+      // Files with _XXXXXXX.xlsx (7+ digits) are typically CLASSE
+      const numericSuffix = name.match(/_(\d+)\.xlsx$/i);
+      const isClasseFile = numericSuffix && numericSuffix[1].length >= 7;
+      
+      if (!isClasseFile) {
+        console.log('CLASSE skip - appears to be SUB file:', name);
+        continue;
+      }
+
+      // Extract date from filename as backup
+      const reportDate = extractDateFromGenialFilename_(name) || subjectDate;
+      
+      const src = `${msg.getDate().toISOString().slice(0,10)} | ${name}`;
+      if (fonteSet.has(src)) { console.log('CLASSE skip by Fonte', src); continue; }
+
+      console.log('CLASSE parse', {subject: subj, name, subjectDate, reportDate, fund});
+      try {
+        const out = parseClasseFromXlsx_(att);
+        console.log('CLASSE parsed', out);
+        if (!out || !out.isClasse) continue;
+
+        rows.push([subjectDate, reportDate, fund, out.fundoDIRaw, out.direitoCredRaw, out.totalLiqRaw, out.ajusteRaw, out.feesJoined, src]);
+        attKept++;
+        msg.markRead();
+        fonteSet.add(src);
+      } catch(e){ console.log('CLASSE error', e && e.message); }
+    }
+  }
+  
+  if (rows.length) {
+    const start = sh.getLastRow() + 1;
+    sh.getRange(start, 1, rows.length, rows[0].length).setValues(rows);
+    sh.getRange(start, 4, rows.length, 5).setNumberFormat('@');
+    sh.getRange(start, 1, rows.length, 2).setNumberFormat('@'); // Keep dates as strings
+    sortByColAsc_(sh, 1);
+  }
+  console.log('CLASSE summary', {msgCount, attSeen, attKept, rows: rows.length});
+  console.log('CLASSE end');
+}
+
+/* ================= IMPROVED EXTRATO (with Genial subject parsing) ================= */
+function ingestExtratoRows(){
+  console.log('EXTRATO start');
+  const ss = SpreadsheetApp.openById(CFG.MASTER_SPREADSHEET_ID);
+  const sh = ensureSheet_(ss, CFG.SHEET_EXTR, [
+    'Subject Date','Report Date','Fund',
+    'Aplicações DI','Resgate DI','Aquisição DC','Recebimento DC','Fonte'
+  ]);
+  const fonteSet = getExistingFonteSet_(sh, 8);
+
+  const rows = [];
+  let msgCount=0, attSeen=0, attKept=0;
+
+  for (const msg of iterMessages_()){
+    msgCount++;
+    const subj = msg.getSubject() || '';
+    
+    // Extract date and fund from subject for Genial emails
+    const subjectDateFromEmail = extractGenialSubjectDate_(subj) || subjectDateISO_(subj);
+    const fund = extractGenialSubjectFund_(subj) || fundFromSubject_(subj);
+
+    for (const att of msg.getAttachments({ includeInlineImages:false, includeAttachments:true })) {
+      attSeen++;
+      const name = att.getName();
+      const isXlsx = /\.(xlsx|xlsm|xls)$/i.test(name);
+      const correctName = /^RelatorioExtratoContaCorrente_/i.test(name);
+      if (!(isXlsx && correctName)) continue;
+
+      // For EXTRATO files, prioritize filename date (it's more reliable)
+      // but fall back to subject date if needed
+      const dateFromFilename = extractDateFromGenialFilename_(name);
+      const subjectDateISO = dateFromFilename || subjectDateFromEmail;
+      const reportDateISO = dateFromFilename || subjectDateFromEmail;
+
+      const src = `${msg.getDate().toISOString().slice(0,10)} | ${name}`;
+      if (fonteSet.has(src)) { console.log('EXTRATO skip by Fonte', src); continue; }
+
+      console.log('EXTRATO parse', {subject: subj, name, extractedDate: dateFromFilename, fund});
+      try {
+        const p = parseExtratoXlsx_Block_(att);
+        console.log('EXTRATO parsed', p);
+        if (!p) continue;
+
+        rows.push([subjectDateISO, reportDateISO, fund, p.aplicDI, p.resgDI, p.aquisDC, p.recebDC, src]);
+        attKept++;
+        msg.markRead();
+        fonteSet.add(src);
+      } catch(e){ console.log('EXTRATO error', e && e.message); }
+    }
+  }
+  
+  if (rows.length) {
+    const start = sh.getLastRow() + 1;
+    sh.getRange(start, 1, rows.length, rows[0].length).setValues(rows);
+    sh.getRange(start, 4, rows.length, 4).setNumberFormat('@');
+    sh.getRange(start, 1, rows.length, 2).setNumberFormat('@');
+    sortByColAsc_(sh, 1);
+  }
+  console.log('EXTRATO summary', {msgCount, attSeen, attKept, rows: rows.length});
+  console.log('EXTRATO end');
+}
+
+/* ================= VERIFIED XLSX PARSING LOGIC ================= */
+
+// SUB: Looking for SUBORDINADA/SUBCLASSE markers and PATRIMÔNIO FECHAMENTO value in column BO
+function parseSubFromXlsx_(attachment){
+  const file = importXlsxToSheetFile_(attachment);
+  console.log('SUB import file', file);
+  if (!file || !file.id) return null;
+  try {
+    const sh = SpreadsheetApp.openById(file.id).getSheets()[0];
+    sh.getRange(1,1,sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+    const vals = sh.getDataRange().getDisplayValues();
+    
+    // First verify this is a SUB file by checking for SUBORDINADA/SUBCLASSE markers
+    let isSub = false;
+    for (let r = 0; r < Math.min(15, vals.length); r++) {
+      for (let c = 0; c < Math.min(15, vals[r].length); c++) {
+        const cellValue = norm(vals[r][c] || '');
+        if (cellValue.includes('SUBORDINADA') || cellValue.includes('SUBCLASSE')) {
+          isSub = true;
+          console.log('SUB found marker at', r+1, c+1);
+          break;
+        }
+      }
+      if (isSub) break;
+    }
+    
+    if (!isSub) {
+      console.log('SUB no marker found');
+      return { isSub: false };
+    }
+
+    // Find PATRIMÔNIO FECHAMENTO row (usually around row 35-40)
+    let rowIdx = -1;
+    for (let r = 30; r < Math.min(50, vals.length); r++) {
+      const colB = norm(vals[r][1] || '');
+      if (colB.includes('PATRIMONIO') && colB.includes('FECHAMENTO')) {
+        rowIdx = r;
+        console.log('SUB found PATRIMÔNIO FECHAMENTO at row', r+1);
+        break;
+      }
+    }
+    
+    // Fallback: look for just PATRIMÔNIO
+    if (rowIdx < 0) {
+      for (let r = 30; r < Math.min(50, vals.length); r++) {
+        const colB = norm(vals[r][1] || '');
+        if (colB.includes('PATRIMONIO')) {
+          rowIdx = r;
+          console.log('SUB fallback PATRIMÔNIO at row', r+1);
+          break;
+        }
+      }
+    }
+    
+    if (rowIdx < 0) rowIdx = 35; // Default fallback row
+    
+    // Value is in column BO (column 67)
+    const colIdx = 66; // BO = column 67, 0-indexed = 66
+    const patrimonioRaw = (vals[rowIdx] && vals[rowIdx][colIdx]) ? String(vals[rowIdx][colIdx]) : '';
+    console.log('SUB value at row', rowIdx+1, 'col BO:', patrimonioRaw);
+    
+    return { isSub: true, patrimonioRaw };
+  } finally { 
+    trashFile_(file.id); 
+  }
+}
+
+// CLASSE: Extract multiple values from specific locations
+function parseClasseFromXlsx_(attachment){
+  const file = importXlsxToSheetFile_(attachment);
+  console.log('CLASSE import file', file);
+  if (!file || !file.id) return null;
+  try {
+    const sh = SpreadsheetApp.openById(file.id).getSheets()[0];
+    sh.getRange(1,1,sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+    const vals = sh.getDataRange().getDisplayValues();
+    
+    // Verify this is a CLASSE file (should have CLASSE marker but not SUBORDINADA)
+    let isClasse = false;
+    for (let r = 0; r < Math.min(15, vals.length); r++) {
+      for (let c = 0; c < Math.min(15, vals[r].length); c++) {
+        const cellValue = norm(vals[r][c] || '');
+        if (cellValue.includes('CLASSE') && !cellValue.includes('SUB')) {
+          isClasse = true;
+          console.log('CLASSE found marker at', r+1, c+1);
+          break;
+        }
+      }
+      if (isClasse) break;
+    }
+    
+    if (!isClasse) {
+      console.log('CLASSE no appropriate marker found');
+      return { isClasse: false };
+    }
+
+    // 1. Fundo DI value (around row 17, column BH or nearby)
+    let fundoDIRaw = '';
+    const fundoRow = 16; // Row 17, 0-indexed
+    const fundoCols = [59, 60, 61]; // BH=60, BG=59, BI=61
+    for (const col of fundoCols) {
+      const value = String(vals[fundoRow] && vals[fundoRow][col] || '').trim();
+      if (value && value !== '0' && value !== '#N/A') {
+        fundoDIRaw = value;
+        console.log('CLASSE Fundo DI at row 17, col', col+1, ':', value);
+        break;
+      }
+    }
+
+    // 2. Find Total Direito Creditório (column BO)
+    let direitoCredRaw = '';
+    const colBO = 66; // Column BO, 0-indexed
+    for (let r = 20; r < Math.min(40, vals.length); r++) {
+      const colB = norm(vals[r][1] || '');
+      if (colB.includes('TOTAL') && colB.includes('DIREITO') && colB.includes('CREDIT')) {
+        direitoCredRaw = String(vals[r][colBO] || '').trim();
+        console.log('CLASSE Direito Creditório at row', r+1, ':', direitoCredRaw);
+        break;
+      }
+    }
+
+    // 3. Find Total Liquidação and fees (column BA)
+    let totalLiqRaw = '';
+    let ajusteRaw = '';
+    const fees = [];
+    const colBA = 52; // Column BA, 0-indexed
+    
+    let rowLiq = -1;
+    for (let r = 25; r < Math.min(50, vals.length); r++) {
+      const colB = norm(vals[r][1] || '');
+      if (colB.includes('TOTAL') && colB.includes('LIQUIDA')) {
+        rowLiq = r;
+        totalLiqRaw = String(vals[r][colBA] || '').trim();
+        console.log('CLASSE Total Liquidação at row', r+1, ':', totalLiqRaw);
+        break;
+      }
+    }
+
+    // Look for fees/ajuste above Total Liquidação
+    if (rowLiq > 0) {
+      for (let r = rowLiq - 10; r < rowLiq; r++) {
+        if (r < 0) continue;
+        const labelB = norm(vals[r][1] || '');
+        const vRaw = String(vals[r][colBA] || '').trim();
+        
+        if (!vRaw || vRaw === '0') continue;
+        
+        if (labelB.includes('AJUSTE')) {
+          ajusteRaw = vRaw;
+          console.log('CLASSE Ajuste at row', r+1, ':', vRaw);
+        }
+        if (/(TAXA|EMOLUMENT|CUSTODIA|ADMINISTRACAO|REGISTRO)/.test(labelB)) {
+          fees.push(`${vals[r][1]}: ${vRaw}`);
+        }
+      }
+    }
+
+    return { 
+      isClasse: true, 
+      fundoDIRaw, 
+      direitoCredRaw, 
+      totalLiqRaw, 
+      ajusteRaw, 
+      feesJoined: fees.join(' | ') 
+    };
+  } finally { 
+    trashFile_(file.id); 
+  }
+}
+
+// EXTRATO: Parse bank statement format
+function parseExtratoXlsx_Block_(attachment){
+  const file = importXlsxToSheetFile_(attachment);
+  console.log('EXTRATO import file', file);
+  if (!file || !file.id) return null;
+  try {
+    const sh = SpreadsheetApp.openById(file.id).getSheets()[0];
+    sh.getRange(1,1,sh.getMaxRows(), sh.getMaxColumns()).breakApart();
+    const vals = sh.getDataRange().getDisplayValues();
+
+    // Find the last date block in column B
+    let lastIdx = -1, lastDate = null;
+    for (let r = 0; r < vals.length; r++) {
+      const dateMatch = String(vals[r][1]||'').match(/\b([0-3]?\d)\/([01]?\d)\/(\d{4})\b/);
+      if (dateMatch) { 
+        const dt = new Date(+dateMatch[3], +dateMatch[2]-1, +dateMatch[1]); 
+        if (!lastDate || dt >= lastDate) { 
+          lastDate = dt; 
+          lastIdx = r;
+        } 
+      }
+    }
+    
+    if (lastIdx < 0) { 
+      console.log('EXTRATO no date found'); 
+      return null; 
+    }
+
+    // Find end of this date's transactions
+    let end = vals.length;
+    for (let r = lastIdx + 1; r < vals.length; r++) {
+      if (/\b([0-3]?\d)\/([01]?\d)\/(\d{4})\b/.test(String(vals[r][1]||''))) { 
+        end = r; 
+        break; 
+      }
+    }
+    
+    console.log('EXTRATO processing date block from row', lastIdx+1, 'to', end);
+    
+    // Column mapping: H=description, M and O=values
+    const H = 7, M = 12, O = 14;
+    let aplicDI = '', resgDI = '', aquisDC = '', recebDC = '';
+
+    for (let r = lastIdx; r < end; r++) {
+      const label = norm(vals[r][H] || '');
+      if (!label) continue;
+      
+      // Value can be in column M or O
+      const raw = String(vals[r][M] || vals[r][O] || '').trim();
+      if (!raw || raw === '0') continue;
+      
+      // Match transaction types
+      if (label.includes('APLICACOES DO DIA')) { 
+        aplicDI = raw; 
+        console.log('EXTRATO Aplicações at row', r+1, ':', raw);
+      }
+      else if (label.includes('RESGATE')) { 
+        resgDI = raw; 
+        console.log('EXTRATO Resgate at row', r+1, ':', raw);
+      }
+      else if (label.includes('AQUISICAO DIREITOS CREDITORIOS')) { 
+        aquisDC = raw; 
+        console.log('EXTRATO Aquisição at row', r+1, ':', raw);
+      }
+      else if (label.includes('RECEBIMENTO DIREITOS CREDITORIOS')) { 
+        recebDC = raw; 
+        console.log('EXTRATO Recebimento at row', r+1, ':', raw);
+      }
+    }
+    
+    return { 
+      aplicDI: aplicDI || '0', 
+      resgDI: resgDI || '0', 
+      aquisDC: aquisDC || '0', 
+      recebDC: recebDC || '0' 
+    };
+  } finally { 
+    trashFile_(file.id); 
+  }
+}

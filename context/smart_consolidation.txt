@@ -1,0 +1,345 @@
+/* ================= SMART CONSOLIDATION ================= */
+
+function consolidateFundDate(){
+  console.log('SMART CONSOLIDATION start');
+  const ss = SpreadsheetApp.openById(CFG.MASTER_SPREADSHEET_ID);
+  const shClass = ss.getSheetByName(CFG.SHEET_CLASS);
+  const shSub   = ss.getSheetByName(CFG.SHEET_SUB);
+  const shExtr  = ss.getSheetByName(CFG.SHEET_EXTR);
+
+  const out = ensureSheet_(ss, 'Consolidado', [
+    'Report Date','Fund',
+    'Fundo DI Bruto','Direito Creditório','Total Liquidação','Ajuste','Fees detectados',
+    'Patrimônio Subclasse',
+    'Aplicações DI','Resgate DI','Aquisição DC','Recebimento DC',
+    'Status','Warnings'
+  ]);
+
+  // Build indexes with deduplication
+  const idxClass = shClass ? buildSmartIndex_(shClass, 'CLASSE') : new Map();
+  const idxSub   = shSub   ? buildSmartIndex_(shSub, 'SUB')     : new Map();
+  const idxExtr  = shExtr  ? buildSmartIndex_(shExtr, 'EXTRATO') : new Map();
+
+  // Get all unique fund/date combinations
+  const allKeys = new Set([...idxClass.keys(), ...idxSub.keys(), ...idxExtr.keys()]);
+  
+  // Track which funds exist and dates for missing data detection
+  const fundsSeen = new Set();
+  const datesSeen = new Set();
+  const fundDateMatrix = new Map(); // Track which funds have data for which dates
+  
+  // First pass: collect all funds and dates
+  for (const key of allKeys) {
+    const [date, fund] = key.split('||');
+    fundsSeen.add(fund);
+    datesSeen.add(date);
+    
+    if (!fundDateMatrix.has(date)) {
+      fundDateMatrix.set(date, new Set());
+    }
+    fundDateMatrix.get(date).add(fund);
+  }
+  
+  // Convert dates to sorted array for finding "last date"
+  const sortedDates = Array.from(datesSeen).sort();
+  const lastDate = sortedDates[sortedDates.length - 1];
+  console.log('Dates found:', sortedDates);
+  console.log('Funds found:', Array.from(fundsSeen));
+  
+  // Build consolidated rows
+  const rows = [];
+  for (const key of allKeys) {
+    const [date, fund] = key.split('||');
+    const c = idxClass.get(key);
+    const s = idxSub.get(key);
+    const e = idxExtr.get(key);
+    
+    let status = 'OK';
+    const warnings = [];
+    
+    // Check for missing sheets
+    const hasSub = s && s.hasData;
+    const hasClass = c && c.hasData;
+    const hasExtr = e && e.hasData;
+    const missingSheets = [];
+    
+    if (!hasSub) missingSheets.push('SUB');
+    if (!hasClass) missingSheets.push('CLASSE');
+    if (!hasExtr) missingSheets.push('EXTRATO');
+    
+    if (missingSheets.length > 0) {
+      if (date === lastDate) {
+        // Last date might be incomplete
+        warnings.push(`Missing ${missingSheets.join(', ')} - may not be sent yet`);
+        status = 'INCOMPLETE';
+      } else {
+        warnings.push(`Missing ${missingSheets.join(', ')}`);
+        status = 'MISSING DATA';
+      }
+    }
+    
+    // Check if conflicts were detected during indexing
+    if (c && c.conflict) warnings.push(`CLASSE conflict: ${c.conflict}`);
+    if (s && s.conflict) warnings.push(`SUB conflict: ${s.conflict}`);
+    if (e && e.conflict) warnings.push(`EXTRATO conflict: ${e.conflict}`);
+    
+    if (warnings.some(w => w.includes('conflict'))) {
+      status = 'CONFLICT';
+    }
+    
+    // Check if other funds have data for this date but this fund doesn't (for all sheets)
+    const fundsForThisDate = fundDateMatrix.get(date);
+    if (fundsForThisDate && fundsForThisDate.size > 1) {
+      // Other funds exist for this date
+      for (const otherFund of fundsSeen) {
+        if (otherFund !== fund) {
+          const otherKey = `${date}||${otherFund}`;
+          const otherHasSub = idxSub.has(otherKey);
+          const otherHasClass = idxClass.has(otherKey);
+          const otherHasExtr = idxExtr.has(otherKey);
+          
+          // If another fund has complete data but this one doesn't
+          if ((otherHasSub && otherHasClass && otherHasExtr) && 
+              (!hasSub || !hasClass || !hasExtr)) {
+            if (!warnings.some(w => w.includes('missing mail'))) {
+              warnings.push('Possibly missing mail report');
+            }
+            break;
+          }
+        }
+      }
+    }
+    
+    rows.push([
+      date, fund,
+      (c && c.fundoDI) || 'NOT FOUND',
+      (c && c.dirCred) || 'NOT FOUND',
+      (c && c.totLiq)  || 'NOT FOUND',
+      (c && c.ajuste)  || 'NOT FOUND',
+      (c && c.fees)    || 'NOT FOUND',
+      (s && s.patrSub) || 'NOT FOUND',
+      (e && e.aplic)   || 'NOT FOUND',
+      (e && e.resg)    || 'NOT FOUND',
+      (e && e.aquis)   || 'NOT FOUND',
+      (e && e.receb)   || 'NOT FOUND',
+      status,
+      warnings.join(' | ')
+    ]);
+  }
+
+  // Add missing fund/date combinations that should exist
+  for (const date of sortedDates) {
+    for (const fund of fundsSeen) {
+      const key = `${date}||${fund}`;
+      if (!allKeys.has(key)) {
+        // This fund/date combination is completely missing
+        const fundsForThisDate = fundDateMatrix.get(date);
+        if (fundsForThisDate && fundsForThisDate.size > 0) {
+          // Other funds have data for this date
+          const status = date === lastDate ? 'MISSING - PENDING' : 'MISSING ALL';
+          const warning = date === lastDate ? 
+            'No reports received - may not be sent yet' : 
+            'No reports received for this date';
+          
+          rows.push([
+            date, fund,
+            'NOT FOUND','NOT FOUND','NOT FOUND','NOT FOUND','NOT FOUND','NOT FOUND',
+            'NOT FOUND','NOT FOUND','NOT FOUND','NOT FOUND',
+            status, warning
+          ]);
+        }
+      }
+    }
+  }
+
+  // Clear and write to sheet
+  out.clear();
+  out.getRange(1,1,1,14).setValues([[
+    'Report Date','Fund',
+    'Fundo DI Bruto','Direito Creditório','Total Liquidação','Ajuste','Fees detectados',
+    'Patrimônio Subclasse',
+    'Aplicações DI','Resgate DI','Aquisição DC','Recebimento DC',
+    'Status','Warnings'
+  ]]);
+  
+  if (rows.length) {
+    // Sort by date (A-Z) then by fund
+    rows.sort((a, b) => {
+      const dateCompare = a[0].localeCompare(b[0]);
+      if (dateCompare !== 0) return dateCompare;
+      return a[1].localeCompare(b[1]);
+    });
+    
+    out.getRange(2,1,rows.length,rows[0].length).setValues(rows);
+    
+    // Format as strings
+    out.getRange(1,1,out.getLastRow(), out.getLastColumn()).setNumberFormat('@');
+    
+    // Apply conditional formatting for status column
+    const statusCol = 13; // Status column
+    const statusRange = out.getRange(2, statusCol, rows.length, 1);
+    
+    // Apply background colors based on status
+    const backgrounds = rows.map(row => {
+      const status = row[12]; // Status is at index 12
+      if (status === 'OK') return ['#d4edda']; // Light green
+      if (status === 'CONFLICT') return ['#f8d7da']; // Light red
+      if (status === 'INCOMPLETE') return ['#fff3cd']; // Light yellow
+      if (status === 'MISSING DATA') return ['#cce5ff']; // Light blue
+      if (status.includes('MISSING')) return ['#f5c6cb']; // Light pink
+      return ['#ffffff']; // White default
+    });
+    
+    if (backgrounds.length > 0) {
+      statusRange.setBackgrounds(backgrounds);
+    }
+    
+    // Make header row bold
+    out.getRange(1, 1, 1, 14).setFontWeight('bold');
+    out.setFrozenRows(1);
+  }
+  
+  console.log('SMART CONSOLIDATION rows:', rows.length);
+  console.log('Status summary:', rows.reduce((acc, row) => {
+    acc[row[12]] = (acc[row[12]] || 0) + 1;
+    return acc;
+  }, {}));
+}
+
+/* ================= Smart Index Builder with Deduplication ================= */
+function buildSmartIndex_(sheet, sheetType) {
+  const last = sheet.getLastRow();
+  const lastCol = sheet.getLastColumn();
+  if (last < 2) return new Map();
+  
+  const vals = sheet.getRange(1, 1, last, lastCol).getDisplayValues();
+  const index = new Map();
+  
+  console.log(`Building smart index for ${sheetType}...`);
+  
+  for (let r = 1; r < vals.length; r++) {
+    const row = vals[r];
+    const fund = String(row[2] || '').trim(); // Column C
+    const dateB = String(row[1] || '').trim(); // Column B
+    
+    if (!fund || !dateB) continue;
+    
+    const key = `${dateB}||${fund}`;
+    
+    // Parse data based on sheet type
+    let data = {};
+    if (sheetType === 'CLASSE') {
+      data = {
+        fundoDI: row[3] || '',
+        dirCred: row[4] || '',
+        totLiq: row[5] || '',
+        ajuste: row[6] || '',
+        fees: row[7] || '',
+        fonte: row[8] || '',
+        hasData: !!(row[3] || row[4] || row[5] || row[6])
+      };
+    } else if (sheetType === 'SUB') {
+      data = {
+        patrSub: row[3] || '',
+        fonte: row[4] || '',
+        hasData: !!(row[3])
+      };
+    } else if (sheetType === 'EXTRATO') {
+      data = {
+        aplic: row[3] || '',
+        resg: row[4] || '',
+        aquis: row[5] || '',
+        receb: row[6] || '',
+        fonte: row[7] || '',
+        hasData: !!(row[3] || row[4] || row[5] || row[6])
+      };
+    }
+    
+    // Check for duplicates and merge if no conflict
+    if (index.has(key)) {
+      const existing = index.get(key);
+      const merged = mergeDataIfNoConflict_(existing, data, sheetType);
+      
+      if (merged.conflict) {
+        console.log(`CONFLICT detected in ${sheetType} for ${key}:`, merged.conflict);
+      }
+      
+      index.set(key, merged);
+    } else {
+      index.set(key, data);
+    }
+  }
+  
+  console.log(`${sheetType} index built with ${index.size} entries`);
+  return index;
+}
+
+/* ================= Merge Logic with Conflict Detection ================= */
+function mergeDataIfNoConflict_(existing, newData, sheetType) {
+  const conflicts = [];
+  const merged = { ...existing };
+  
+  // Define which fields to check for conflicts based on sheet type
+  let fieldsToCheck = [];
+  if (sheetType === 'CLASSE') {
+    fieldsToCheck = ['fundoDI', 'dirCred', 'totLiq', 'ajuste'];
+  } else if (sheetType === 'SUB') {
+    fieldsToCheck = ['patrSub'];
+  } else if (sheetType === 'EXTRATO') {
+    fieldsToCheck = ['aplic', 'resg', 'aquis', 'receb'];
+  }
+  
+  // Check each field for conflicts
+  for (const field of fieldsToCheck) {
+    if (existing[field] && newData[field]) {
+      // Both have values - check if they're different
+      const existingVal = normalizeValue_(existing[field]);
+      const newVal = normalizeValue_(newData[field]);
+      
+      if (existingVal !== newVal && existingVal !== 'NOT FOUND' && newVal !== 'NOT FOUND') {
+        conflicts.push(`${field}: "${existingVal}" vs "${newVal}"`);
+      } else if (!merged[field] || merged[field] === 'NOT FOUND') {
+        // Use the non-empty value
+        merged[field] = newData[field];
+      }
+    } else if (!existing[field] && newData[field]) {
+      // Only new has value - use it
+      merged[field] = newData[field];
+    }
+  }
+  
+  // Merge fees (concatenate if both exist)
+  if (sheetType === 'CLASSE' && existing.fees && newData.fees) {
+    if (existing.fees !== newData.fees) {
+      merged.fees = `${existing.fees} | ${newData.fees}`;
+    }
+  }
+  
+  // Update hasData flag
+  merged.hasData = existing.hasData || newData.hasData;
+  
+  // Add conflict information if any
+  if (conflicts.length > 0) {
+    merged.conflict = conflicts.join('; ');
+  }
+  
+  // Merge fonte (source) information
+  if (existing.fonte && newData.fonte && existing.fonte !== newData.fonte) {
+    merged.fonte = `${existing.fonte} + ${newData.fonte}`;
+  } else if (newData.fonte) {
+    merged.fonte = newData.fonte;
+  }
+  
+  return merged;
+}
+
+/* ================= Helper to normalize values for comparison ================= */
+function normalizeValue_(value) {
+  // Remove spaces, convert to uppercase, remove common punctuation
+  return String(value || '')
+    .trim()
+    .toUpperCase()
+    .replace(/\s+/g, ' ')
+    .replace(/[.,]/g, '')
+    .replace(/^R\$\s*/i, '');
+}

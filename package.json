@@ -1,0 +1,40 @@
+{
+  "name": "appscript-context7-project",
+  "version": "1.0.0",
+  "description": "Google Apps Script project with Context7 documentation integration",
+  "scripts": {
+    "login": "clasp login",
+    "create": "clasp create --type webapp --title 'Context7 Apps Script Project'",
+    "push": "clasp push",
+    "watch": "clasp push --watch",
+    "pull": "clasp pull",
+    "open": "clasp open",
+    "logs": "clasp logs",
+    "deploy": "clasp deploy",
+    "undeploy": "clasp undeploy",
+    "version": "clasp version",
+    "status": "clasp status"
+  },
+  "keywords": [
+    "google-apps-script",
+    "context7",
+    "automation",
+    "google-workspace",
+    "spreadsheets",
+    "web-app"
+  ],
+  "author": "Your Name",
+  "license": "MIT",
+  "devDependencies": {
+    "@google/clasp": "^2.4.2",
+    "@types/google-apps-script": "^1.0.83"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/yourusername/appscript-context7-project.git"
+  },
+  "bugs": {
+    "url": "https://github.com/yourusername/appscript-context7-project/issues"
+  },
+  "homepage": "https://github.com/yourusername/appscript-context7-project#readme"
+}
